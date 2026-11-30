@@ -76,6 +76,7 @@ SOCKS5 username/password authentication does not encrypt the credentials on
 its own. Use a local proxy or a trusted network path. This setting covers the
 daemon's control, DERP and log upload TCP paths, and selected IPv4 UDP paths
 via SOCKS5 UDP ASSOCIATE. Proxy UDP support, NAT and the remote peer affect
-whether peer traffic can connect directly. The package smoke test runs without
-an account and checks local installation and LocalAPI. See the source tree's
+whether peer traffic can connect directly. The release workflow builds the
+package and verifies its asset checksums. It does not run installation,
+upgrade, repair, uninstall, or connectivity tests. See the source tree's
 `docs/upstream-socks5.md` for the detailed data path boundaries.

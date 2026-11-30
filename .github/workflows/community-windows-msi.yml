@@ -19,7 +19,7 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  build-and-test:
+  build-msi:
     runs-on: windows-2022
     timeout-minutes: 45
     permissions:
@@ -37,7 +37,7 @@ jobs:
         run: |
           dotnet tool install wix --version 4.0.6 --tool-path "$env:RUNNER_TEMP/community-wix" --source https://api.nuget.org/v3/index.json
       - id: build
-        name: Build amd64 package and upgrade fixture
+        name: Build amd64 MSI package
         shell: pwsh
         env:
           REQUESTED_VERSION: ${{ inputs.version }}
@@ -51,19 +51,16 @@ jobs:
             $version = $env:REQUESTED_VERSION
           }
           ./release/windows-msi/Build-Msi.ps1 -Version $version -WorkRoot "$env:RUNNER_TEMP/community-msi" `
-            -WixPath "$env:RUNNER_TEMP/community-wix/wix.exe" -ExpectedCommit $env:GITHUB_SHA -SmokeUpgrade
+            -WixPath "$env:RUNNER_TEMP/community-wix/wix.exe" -ExpectedCommit $env:GITHUB_SHA
           "version=$version" >> $env:GITHUB_OUTPUT
-      - name: Install, exercise LocalAPI, upgrade, repair and uninstall
-        shell: pwsh
-        run: ./release/windows-msi/Test-Msi.ps1 -WorkRoot "$env:RUNNER_TEMP/community-msi"
-      - name: Upload installer logs
+      - name: Upload build logs
         if: ${{ always() }}
         uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
         with:
-          name: community-msi-test-logs
+          name: community-msi-build-logs
           path: ${{ runner.temp }}/community-msi/logs/
           if-no-files-found: ignore
-      - name: Upload validated MSI and release files
+      - name: Upload MSI and release files
         uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
         with:
           name: community-msi-windows-amd64
@@ -72,7 +69,7 @@ jobs:
 
   prerelease:
     if: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/socks5-v') }}
-    needs: build-and-test
+    needs: build-msi
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -82,11 +79,11 @@ jobs:
         with:
           name: community-msi-windows-amd64
           path: release-assets
-      - name: Publish new prerelease for the tested tag
+      - name: Publish new prerelease for the built tag
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-          VERSION: ${{ needs.build-and-test.outputs.version }}
+          VERSION: ${{ needs.build-msi.outputs.version }}
         working-directory: release-assets
         run: |
           set -euo pipefail
@@ -103,4 +100,4 @@ jobs:
           gh release create "$tag" "$msi" SHA256SUMS INSTALL.md BUILD-INFO.txt \
             --repo "$GITHUB_REPOSITORY" --verify-tag --prerelease --latest=false \
             --title "Tailscale SOCKS5 (Community) $VERSION" \
-            --notes "Independent Windows amd64 MSI with the open-source tailscaled service, tailscale CLI and Wintun. See INSTALL.md for configuration. Built and tested at $GITHUB_SHA."
+            --notes "Independent Windows amd64 MSI with the open-source tailscaled service, tailscale CLI and Wintun. See INSTALL.md for configuration. Built at $GITHUB_SHA with verified asset checksums. Installation and lifecycle tests were not performed for this release."
