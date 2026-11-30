@@ -44,6 +44,8 @@ import (
 	"tailscale.com/health"
 	"tailscale.com/net/dnscache"
 	"tailscale.com/net/dnsfallback"
+	"tailscale.com/net/netmon"
+	"tailscale.com/net/netns"
 	"tailscale.com/net/netutil"
 	"tailscale.com/net/netx"
 	"tailscale.com/net/sockstats"
@@ -102,7 +104,9 @@ func (a *Dialer) dial(ctx context.Context) (*ClientConn, error) {
 	// If we don't have a dial plan, just fall back to dialing the single
 	// host we know about.
 	useDialPlan := envknob.BoolDefaultTrue("TS_USE_CONTROL_DIAL_PLAN")
-	if !useDialPlan || a.DialPlan == nil || len(a.DialPlan.Candidates) == 0 {
+	// In explicit SOCKS5 mode, use the original hostname and let the proxy
+	// choose the route. In particular, do not enter the ACE proxy path.
+	if netns.UpstreamSOCKS5Enabled() || !useDialPlan || a.DialPlan == nil || len(a.DialPlan.Candidates) == 0 {
 		return a.dialHost(ctx)
 	}
 	candidates := a.DialPlan.Candidates
@@ -403,23 +407,32 @@ var HookMakeACEDialer feature.Hook[func(dialer netx.DialFunc, aceHost string, op
 //
 // Only the provided ctx is used, not a.ctx.
 func (a *Dialer) tryURLUpgrade(ctx context.Context, u *url.URL, optAddr netip.Addr, optACEHost string, init []byte) (_ net.Conn, retErr error) {
+	upstreamSOCKS5 := netns.UpstreamSOCKS5Enabled()
 	var dns *dnscache.Resolver
 
-	// If we were provided an address to dial, then create a resolver that just
-	// returns that value; otherwise, fall back to DNS.
-	if optAddr.IsValid() {
-		dns = &dnscache.Resolver{
-			SingleHostStaticResult: []netip.Addr{optAddr},
-			SingleHost:             u.Hostname(),
-			Logf:                   a.Logf, // not a.logf method; we want to propagate nil-ness
+	// Unless SOCKS resolves the destination, use the candidate IP or the
+	// local resolver. The request URL keeps the original service identity.
+	if !upstreamSOCKS5 {
+		if optAddr.IsValid() {
+			dns = &dnscache.Resolver{
+				SingleHostStaticResult: []netip.Addr{optAddr},
+				SingleHost:             u.Hostname(),
+				Logf:                   a.Logf, // not a.logf method; we want to propagate nil-ness
+			}
+		} else {
+			dns = a.resolver()
 		}
-	} else {
-		dns = a.resolver()
 	}
 
 	var dialer netx.DialFunc
 	if a.Dialer != nil {
 		dialer = a.Dialer
+	} else if upstreamSOCKS5 {
+		netMon := a.NetMon
+		if netMon == nil {
+			netMon = netmon.NewStatic()
+		}
+		dialer = netns.NewDialer(a.logf, netMon).DialContext
 	} else {
 		dialer = stdDialer.DialContext
 	}
@@ -436,7 +449,7 @@ func (a *Dialer) tryURLUpgrade(ctx context.Context, u *url.URL, optAddr netip.Ad
 	}
 
 	// On macOS, see if Screen Time is blocking things.
-	if runtime.GOOS == "darwin" {
+	if runtime.GOOS == "darwin" && !upstreamSOCKS5 {
 		var proxydIntercepted atomic.Bool // intercepted by macOS webfilterproxyd
 		origDialer := dialer
 		dialer = func(ctx context.Context, network, address string) (net.Conn, error) {
@@ -461,7 +474,12 @@ func (a *Dialer) tryURLUpgrade(ctx context.Context, u *url.URL, optAddr netip.Ad
 
 	tr := netutil.NewDefaultTransport()
 	defer tr.CloseIdleConnections()
-	if optACEHost != "" {
+	if upstreamSOCKS5 {
+		tr.Proxy = nil
+		tr.DialContext = dialer
+		tr.DialTLS = nil
+		tr.DialTLSContext = nil
+	} else if optACEHost != "" {
 		// If using ACE, we don't want to use any HTTP proxy.
 		// ACE is already a tunnel+proxy.
 		// TODO(tailscale/corp#32483): use system proxy too?
@@ -501,7 +519,9 @@ func (a *Dialer) tryURLUpgrade(ctx context.Context, u *url.URL, optAddr netip.Ad
 		return nil // regardless
 	}
 
-	tr.DialTLSContext = dnscache.TLSDialer(dialer, dns, tr.TLSClientConfig)
+	if !upstreamSOCKS5 {
+		tr.DialTLSContext = dnscache.TLSDialer(dialer, dns, tr.TLSClientConfig)
+	}
 	tr.DisableCompression = true
 
 	// (mis)use httptrace to extract the underlying net.Conn from the

@@ -102,19 +102,6 @@ func (c *RebindingUDPConn) sendConn(flow int) (int, nettype.PacketConn) {
 	return i, g.conns[i]
 }
 
-func (c *RebindingUDPConn) readFromWithInitPconn(i int, pconn nettype.PacketConn, b []byte) (int, netip.AddrPort, error) {
-	for {
-		n, addr, err := pconn.ReadFromUDPAddrPort(b)
-		if err != nil {
-			if cur := c.currentConn(i); cur != pconn {
-				pconn = cur
-				continue
-			}
-		}
-		return n, addr, err
-	}
-}
-
 // WriteWireGuardBatchTo writes buffs to addr. It serves primarily as an alias
 // for [batching.Conn.WriteBatchTo], with fallback to single packet operations
 // if c.pconn is not a [batching.Conn].
@@ -125,6 +112,12 @@ func (c *RebindingUDPConn) readFromWithInitPconn(i int, pconn nettype.PacketConn
 // for Geneve encapsulation: Geneve protocol is set to [packet.GeneveProtocolWireGuard],
 // and the control bit is left unset.
 func (c *RebindingUDPConn) WriteWireGuardBatchTo(flow int, buffs [][]byte, addr epAddr, offset int) error {
+	return c.writeWireGuardBatchTo(flow, buffs, addr, offset, nil)
+}
+
+// A pinned socket is used for replies to a packet received on a SOCKS
+// association. Those replies must not migrate to a replacement association.
+func (c *RebindingUDPConn) writeWireGuardBatchTo(flow int, buffs [][]byte, addr epAddr, offset int, pinned nettype.PacketConn) error {
 	if offset != packet.GeneveFixedHeaderLength {
 		return fmt.Errorf("RebindingUDPConn.WriteWireGuardBatchTo: [unexpected] offset (%d) != Geneve header length (%d)", offset, packet.GeneveFixedHeaderLength)
 	}
@@ -134,6 +127,9 @@ func (c *RebindingUDPConn) WriteWireGuardBatchTo(flow int, buffs [][]byte, addr 
 	}
 	for {
 		i, pconn := c.sendConn(flow)
+		if pinned != nil {
+			pconn = pinned
+		}
 		b, ok := pconn.(batching.Conn)
 		if !ok {
 			for _, buf := range buffs {
@@ -142,7 +138,12 @@ func (c *RebindingUDPConn) WriteWireGuardBatchTo(flow int, buffs [][]byte, addr 
 				} else {
 					buf = buf[offset:]
 				}
-				_, err := c.writeToUDPAddrPortWithInitPconn(i, pconn, buf, addr.ap)
+				var err error
+				if pinned != nil {
+					_, err = pconn.WriteToUDPAddrPort(buf, addr.ap)
+				} else {
+					_, err = c.writeToUDPAddrPortWithInitPconn(i, pconn, buf, addr.ap)
+				}
 				if err != nil {
 					return err
 				}
@@ -150,11 +151,8 @@ func (c *RebindingUDPConn) WriteWireGuardBatchTo(flow int, buffs [][]byte, addr 
 			return nil
 		}
 		err := b.WriteBatchTo(buffs, addr.ap, gh, offset)
-		if err != nil {
-			if pconn != c.currentConn(i) {
-				continue
-			}
-			return err
+		if err != nil && pinned == nil && pconn != c.currentConn(i) {
+			continue
 		}
 		return err
 	}
@@ -164,24 +162,33 @@ func (c *RebindingUDPConn) WriteWireGuardBatchTo(flow int, buffs [][]byte, addr 
 // packet operations if c.pconn is not a [batching.Conn].
 // It reads from socket i.
 func (c *RebindingUDPConn) ReadBatch(i int, slab []byte, batchingPackets []batching.ReceivedPacket) (int, error) {
+	n, _, err := c.readBatch(i, slab, batchingPackets)
+	return n, err
+}
+
+// readBatch also returns the socket that actually delivered the packet.
+func (c *RebindingUDPConn) readBatch(i int, slab []byte, batchingPackets []batching.ReceivedPacket) (int, nettype.PacketConn, error) {
 	for {
 		pconn := c.connAt(i)
 		b, ok := pconn.(batching.Conn)
 		if !ok {
-			n, ap, err := c.readFromWithInitPconn(i, pconn, slab)
+			n, ap, err := pconn.ReadFromUDPAddrPort(slab)
+			if err != nil && pconn != c.currentConn(i) {
+				continue
+			}
 			if err == nil {
 				batchingPackets[0].Offset = 0
 				batchingPackets[0].Size = n
 				batchingPackets[0].Source = netaddr.Unmap(ap)
-				return 1, nil
+				return 1, pconn, nil
 			}
-			return 0, err
+			return 0, pconn, err
 		}
 		n, err := b.ReadBatch(slab, batchingPackets)
 		if err != nil && pconn != c.currentConn(i) {
 			continue
 		}
-		return n, err
+		return n, pconn, err
 	}
 }
 

@@ -1,0 +1,106 @@
+name: Community Windows MSI
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Three-field community MSI version, e.g. 0.1.0'
+        required: true
+        default: '0.1.0'
+        type: string
+  push:
+    tags:
+      - 'socks5-v*'
+
+permissions: {}
+
+concurrency:
+  group: community-windows-msi-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-and-test:
+    runs-on: windows-2022
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.build.outputs.version }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Install WiX 4.0.6
+        shell: pwsh
+        run: |
+          dotnet tool install wix --version 4.0.6 --tool-path "$env:RUNNER_TEMP/community-wix" --source https://api.nuget.org/v3/index.json
+      - id: build
+        name: Build amd64 package and upgrade fixture
+        shell: pwsh
+        env:
+          REQUESTED_VERSION: ${{ inputs.version }}
+        run: |
+          if ($env:GITHUB_EVENT_NAME -eq 'push') {
+            if ($env:GITHUB_REF -cnotmatch '\Arefs/tags/socks5-v([0-9.]+)\z') { throw 'Invalid release tag.' }
+            $version = $Matches[1]
+            $tagCommit = git rev-parse --verify "$env:GITHUB_REF^{commit}"
+            if ($LASTEXITCODE -ne 0 -or $tagCommit -cne $env:GITHUB_SHA) { throw 'Release tag does not identify the checkout commit.' }
+          } else {
+            $version = $env:REQUESTED_VERSION
+          }
+          ./release/windows-msi/Build-Msi.ps1 -Version $version -WorkRoot "$env:RUNNER_TEMP/community-msi" `
+            -WixPath "$env:RUNNER_TEMP/community-wix/wix.exe" -ExpectedCommit $env:GITHUB_SHA -SmokeUpgrade
+          "version=$version" >> $env:GITHUB_OUTPUT
+      - name: Install, exercise LocalAPI, upgrade, repair and uninstall
+        shell: pwsh
+        run: ./release/windows-msi/Test-Msi.ps1 -WorkRoot "$env:RUNNER_TEMP/community-msi"
+      - name: Upload installer logs
+        if: ${{ always() }}
+        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
+        with:
+          name: community-msi-test-logs
+          path: ${{ runner.temp }}/community-msi/logs/
+          if-no-files-found: ignore
+      - name: Upload validated MSI and release files
+        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
+        with:
+          name: community-msi-windows-amd64
+          path: ${{ runner.temp }}/community-msi/assets/
+          if-no-files-found: error
+
+  prerelease:
+    if: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/socks5-v') }}
+    needs: build-and-test
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: community-msi-windows-amd64
+          path: release-assets
+      - name: Publish new prerelease for the tested tag
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.build-and-test.outputs.version }}
+        working-directory: release-assets
+        run: |
+          set -euo pipefail
+          [[ "$VERSION" =~ ^(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,4})$ ]]
+          tag="socks5-v$VERSION"
+          [[ "$GITHUB_REF" == "refs/tags/$tag" ]]
+          msi="tailscale-socks5-$VERSION-windows-amd64.msi"
+          grep -Fx "Source commit: $GITHUB_SHA" BUILD-INFO.txt
+          sha256sum --check --strict SHA256SUMS
+          remote_commit=$(gh api "repos/$GITHUB_REPOSITORY/commits/refs/tags/$tag" --jq '.sha')
+          [[ "$remote_commit" == "$GITHUB_SHA" ]] || { echo 'The release tag moved or no longer exists.' >&2; exit 1; }
+          existing=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq ".[] | select(.tag_name == \"$tag\") | .id")
+          [[ -z "$existing" ]] || { echo "A release already exists for $tag." >&2; exit 1; }
+          gh release create "$tag" "$msi" SHA256SUMS INSTALL.md BUILD-INFO.txt \
+            --repo "$GITHUB_REPOSITORY" --verify-tag --prerelease --latest=false \
+            --title "Tailscale SOCKS5 (Community) $VERSION" \
+            --notes "Independent Windows amd64 MSI with the open-source tailscaled service, tailscale CLI and Wintun. See INSTALL.md for configuration. Built and tested at $GITHUB_SHA."

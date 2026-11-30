@@ -43,6 +43,7 @@ import (
 	"tailscale.com/net/dnscache"
 	"tailscale.com/net/dnsfallback"
 	"tailscale.com/net/netmon"
+	"tailscale.com/net/netns"
 	"tailscale.com/net/netutil"
 	"tailscale.com/net/netx"
 	"tailscale.com/net/tlsdial"
@@ -330,8 +331,9 @@ func NewDirect(opts Options) (*Direct, error) {
 		Logf:             opts.Logf,
 	}
 
+	upstreamSOCKS5 := netns.UpstreamSOCKS5Enabled()
 	httpc := opts.HTTPTestClient
-	if httpc == nil && runtime.GOOS == "js" {
+	if httpc == nil && runtime.GOOS == "js" && !upstreamSOCKS5 {
 		// In js/wasm, net/http.Transport (as of Go 1.18) will
 		// only use the browser's Fetch API if you're using
 		// the DefaultClient (or a client without dial hooks
@@ -341,7 +343,9 @@ func NewDirect(opts Options) (*Direct, error) {
 	var interceptedDial *atomic.Bool
 	if httpc == nil {
 		tr := netutil.NewDefaultTransport()
-		if buildfeatures.HasUseProxy {
+		if upstreamSOCKS5 {
+			tr.Proxy = nil
+		} else if buildfeatures.HasUseProxy {
 			tr.Proxy = feature.HookProxyFromEnvironment.GetOrNil()
 			if f, ok := feature.HookProxySetTransportGetProxyConnectHeader.GetOk(); ok {
 				f(tr)
@@ -354,10 +358,18 @@ func NewDirect(opts Options) (*Direct, error) {
 			tr.TLSClientConfig.RootCAs = opts.ExtraRootCAs
 		}
 		tr.TLSClientConfig = tlsdial.Config(opts.HealthTracker, tr.TLSClientConfig)
-		var dialFunc netx.DialFunc
-		dialFunc, interceptedDial = makeScreenTimeDetectingDialFunc(opts.Dialer.SystemDial)
-		tr.DialContext = dnscache.Dialer(dialFunc, dnsCache)
-		tr.DialTLSContext = dnscache.TLSDialer(dialFunc, dnsCache, tr.TLSClientConfig)
+		if upstreamSOCKS5 {
+			// Let SOCKS resolve the destination. net/http still uses the
+			// request hostname for Host, SNI and certificate validation.
+			tr.DialContext = opts.Dialer.SystemDial
+			tr.DialTLS = nil
+			tr.DialTLSContext = nil
+		} else {
+			var dialFunc netx.DialFunc
+			dialFunc, interceptedDial = makeScreenTimeDetectingDialFunc(opts.Dialer.SystemDial)
+			tr.DialContext = dnscache.Dialer(dialFunc, dnsCache)
+			tr.DialTLSContext = dnscache.TLSDialer(dialFunc, dnsCache, tr.TLSClientConfig)
+		}
 		tr.ForceAttemptHTTP2 = true
 		// Disable implicit gzip compression; the various
 		// handlers (register, map, set-dns, etc) do their own

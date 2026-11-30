@@ -633,7 +633,14 @@ func (de *endpoint) DstToBytes() []byte  { return packIPPort(de.fakeWGAddr) }
 //
 // TODO(val): Rewrite the addrFor*Locked() variations to share code.
 func (de *endpoint) addrForSendLocked(now mono.Time, forceMirror bool) (udpAddr epAddr, derpAddr netip.AddrPort, sendWGPing bool) {
+	proxyUDP := de.c != nil && de.c.upstreamSOCKS != nil
+	if proxyUDP && !de.c.socksUDPReady() {
+		return epAddr{}, de.derpAddr, false
+	}
 	udpAddr = de.bestAddr.epAddr
+	if proxyUDP && udpAddr.ap.Addr().Is6() {
+		udpAddr = epAddr{}
+	}
 
 	if udpAddr.ap.IsValid() && !now.After(de.trustBestAddrUntil) && !forceMirror {
 		return udpAddr, netip.AddrPort{}, false
@@ -660,6 +667,25 @@ func (de *endpoint) addrForSendLocked(now mono.Time, forceMirror bool) (udpAddr 
 //
 // de.mu must be held.
 func (de *endpoint) addrForWireGuardSendLocked(now mono.Time) (udpAddr epAddr, shouldPing bool) {
+	if de.c != nil && de.c.upstreamSOCKS != nil {
+		// A bare WireGuard peer does not speak disco. Native ICMP cannot
+		// probe a path through SOCKS5, so pick among usable IPv4 candidates
+		// without assigning native latency to the proxied path.
+		var n int
+		for ap := range de.endpointState {
+			if ap.Addr().Is4() {
+				n++
+				if rand.IntN(n) == 0 {
+					udpAddr.ap = ap
+				}
+			}
+		}
+		if udpAddr.ap.IsValid() {
+			de.bestAddr.epAddr = udpAddr
+			de.trustBestAddrUntil = now.Add(time.Second)
+		}
+		return udpAddr, false
+	}
 	if len(de.endpointState) == 0 {
 		de.c.logf("magicsock: addrForSendWireguardLocked: [unexpected] no candidates available for endpoint")
 		return udpAddr, false
@@ -1133,6 +1159,8 @@ func (de *endpoint) send(flow int, buffs [][]byte, offset int, forceMirror bool)
 	}
 	de.noteTxActivityExtTriggerLocked(now)
 	de.lastSendAny = now
+	// Preserve a fallback for an association that closes during the send.
+	homeDERP := de.derpAddr
 	de.mu.Unlock()
 
 	if !udpAddr.ap.IsValid() && !derpAddr.IsValid() {
@@ -1149,6 +1177,14 @@ func (de *endpoint) send(flow int, buffs [][]byte, offset int, forceMirror bool)
 	var err error
 	if hasUDPTransport && udpAddr.ap.IsValid() {
 		_, err = de.c.sendUDPBatch(flow, udpAddr, buffs, offset)
+		if err != nil && de.c.upstreamSOCKS != nil && !derpAddr.IsValid() {
+			derpAddr = homeDERP
+			if !derpAddr.IsValid() {
+				if rid := de.c.fallbackDERPRegionForPeer(de.publicKey); rid != 0 {
+					derpAddr = netip.AddrPortFrom(tailcfg.DerpMagicIPAddr, uint16(rid))
+				}
+			}
+		}
 
 		// If the error is known to indicate that the endpoint is no longer
 		// usable, clear the endpoint statistics so that the next send will
@@ -1467,7 +1503,7 @@ func (de *endpoint) sendDiscoPingsLocked(now mono.Time, sendCallMeMaybe bool) {
 // a WireGuard only endpoint and initiates an ICMP ping for useable
 // addresses.
 func (de *endpoint) sendWireGuardOnlyPingsLocked(now mono.Time) {
-	if !hasUDPTransport {
+	if !hasUDPTransport || de.c.upstreamSOCKS != nil {
 		return
 	}
 

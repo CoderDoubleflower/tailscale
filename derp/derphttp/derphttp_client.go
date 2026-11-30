@@ -291,6 +291,8 @@ func (c *Client) urlString(node *tailcfg.DERPNode) string {
 	host := node.HostName
 	if node.DERPPort != 0 && node.DERPPort != defaultPort {
 		host = net.JoinHostPort(host, fmt.Sprint(node.DERPPort))
+	} else if ip, err := netip.ParseAddr(host); err == nil && ip.Is6() {
+		host = "[" + host + "]"
 	}
 	return fmt.Sprintf("%s://%s/derp", proto, host)
 }
@@ -680,13 +682,14 @@ func (c *Client) SetURLDialer(dialer netx.DialFunc) {
 
 func (c *Client) dialURL(ctx context.Context) (net.Conn, error) {
 	host := c.url.Hostname()
-	if c.dialer != nil {
+	upstreamSOCKS5 := netns.UpstreamSOCKS5Enabled()
+	if c.dialer != nil && !upstreamSOCKS5 {
 		return c.dialer(ctx, "tcp", net.JoinHostPort(host, urlPort(c.url)))
 	}
 	hostOrIP := host
 	dialer := netns.NewDialer(c.logf, c.netMon)
 
-	if c.DNSCache != nil {
+	if c.DNSCache != nil && !upstreamSOCKS5 {
 		ip, _, _, err := c.DNSCache.LookupIP(ctx, host)
 		if err == nil {
 			hostOrIP = ip.String()
@@ -810,16 +813,17 @@ const dialNodeTimeout = 1500 * time.Millisecond
 // TODO(bradfitz): longer if no options remain perhaps? ...  Or longer
 // overall but have dialRegion start overlapping races?
 func (c *Client) dialNode(ctx context.Context, n *tailcfg.DERPNode) (net.Conn, error) {
-	// First see if we need to use an HTTP proxy.
-	proxyReq := &http.Request{
-		Method: "GET", // doesn't really matter
-		URL: &url.URL{
-			Scheme: "https",
-			Host:   c.tlsServerName(n),
-			Path:   "/", // unused
-		},
-	}
-	if buildfeatures.HasUseProxy {
+	upstreamSOCKS5 := netns.UpstreamSOCKS5Enabled()
+	// Only consult platform HTTP proxy settings in the default mode.
+	if buildfeatures.HasUseProxy && !upstreamSOCKS5 {
+		proxyReq := &http.Request{
+			Method: "GET", // doesn't really matter
+			URL: &url.URL{
+				Scheme: "https",
+				Host:   c.tlsServerName(n),
+				Path:   "/", // unused
+			},
+		}
 		if proxyFromEnv, ok := feature.HookProxyFromEnvironment.GetOk(); ok {
 			if proxyURL, err := proxyFromEnv(proxyReq); err == nil && proxyURL != nil {
 				return c.dialNodeUsingProxy(ctx, n, proxyURL)
@@ -850,6 +854,11 @@ func (c *Client) dialNode(ctx context.Context, n *tailcfg.DERPNode) (net.Conn, e
 			}
 		}
 
+		if upstreamSOCKS5 {
+			// The proxy's address family is independent of the DERP target's.
+			// A hostname leaves target resolution and family selection to SOCKS.
+			proto = "tcp"
+		}
 		nwait++
 		go func() {
 			if proto == "tcp4" && c.preferIPv6() {
@@ -881,11 +890,17 @@ func (c *Client) dialNode(ctx context.Context, n *tailcfg.DERPNode) (net.Conn, e
 			}
 		}()
 	}
-	if shouldDialProto(n.IPv4, netip.Addr.Is4) {
-		startDial(n.IPv4, "tcp4")
-	}
-	if shouldDialProto(n.IPv6, netip.Addr.Is6) {
-		startDial(n.IPv6, "tcp6")
+	if upstreamSOCKS5 && n.IPv4 == "" && n.IPv6 == "" {
+		// Send one CONNECT for HostName. It may be a DNS name or an IP
+		// literal of either family.
+		startDial(n.HostName, "tcp")
+	} else {
+		if shouldDialProto(n.IPv4, netip.Addr.Is4) {
+			startDial(n.IPv4, "tcp4")
+		}
+		if shouldDialProto(n.IPv6, netip.Addr.Is6) {
+			startDial(n.IPv6, "tcp6")
+		}
 	}
 	if nwait == 0 {
 		return nil, errors.New("both IPv4 and IPv6 are explicitly disabled for node")

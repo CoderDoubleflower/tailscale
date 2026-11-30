@@ -1,0 +1,85 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- SPDX-License-Identifier: BSD-3-Clause -->
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package Name="Tailscale SOCKS5 (Community)" Manufacturer="CoderDoubleflower"
+           Version="$(var.PackageVersion)" UpgradeCode="{9965C82D-FAEC-4BAE-82E8-F08759F202D3}"
+           Scope="perMachine" InstallerVersion="500">
+    <MajorUpgrade Schedule="afterInstallInitialize"
+                  DowngradeErrorMessage="A newer Tailscale SOCKS5 (Community) package is already installed." />
+    <Upgrade Id="{9965C82D-FAEC-4BAE-82E8-F08759F202D3}">
+      <UpgradeVersion Minimum="$(var.PackageVersion)" Maximum="$(var.PackageVersion)"
+                      IncludeMinimum="yes" IncludeMaximum="yes" OnlyDetect="yes" Property="COMMUNITY_SAME_VERSION" />
+    </Upgrade>
+    <Launch Condition="Installed OR NOT COMMUNITY_SAME_VERSION"
+            Message="This community version is already installed. Use its original installer to repair it, or install a newer version." />
+    <MediaTemplate EmbedCab="yes" />
+
+    <Property Id="COMMUNITY_SERVICETYPE" Secure="yes">
+      <RegistrySearch Id="FindTailscaleServiceType" Root="HKLM" Key="SYSTEM\CurrentControlSet\Services\Tailscale"
+                      Name="Type" Type="raw" Bitness="always64" />
+    </Property>
+    <Property Id="COMMUNITY_SERVICEIMAGE" Secure="yes">
+      <RegistrySearch Id="FindTailscaleServiceImage" Root="HKLM" Key="SYSTEM\CurrentControlSet\Services\Tailscale"
+                      Name="ImagePath" Type="raw" Bitness="always64" />
+    </Property>
+    <Property Id="COMMUNITY_SERVICEMARKER" Secure="yes">
+      <RegistrySearch Id="FindCommunityServiceMarker" Root="HKLM" Key="SYSTEM\CurrentControlSet\Services\Tailscale"
+                      Name="TailscaleCommunityMSI" Type="raw" Bitness="always64" />
+    </Property>
+    <!-- AppSearch prefixes raw REG_EXPAND_SZ values with #% (ImagePath may also be REG_SZ). -->
+    <SetProperty Id="CommunityImageQuoted" Value="&quot;[ProgramFiles64Folder]Tailscale SOCKS5 Community\tailscaled.exe&quot;"
+                 Action="SetCommunityImageQuoted" Before="SetCommunityImageExpandableQuoted" Sequence="both" />
+    <SetProperty Id="CommunityImagePlain" Value="[ProgramFiles64Folder]Tailscale SOCKS5 Community\tailscaled.exe"
+                 Action="SetCommunityImagePlain" Before="SetCommunityImageQuoted" Sequence="both" />
+    <SetProperty Id="CommunityImageExpandableQuoted" Value="#%[CommunityImageQuoted]"
+                 Action="SetCommunityImageExpandableQuoted" Before="SetCommunityImageExpandablePlain" Sequence="both" />
+    <SetProperty Id="CommunityImageExpandablePlain" Value="#%[CommunityImagePlain]"
+                 Before="LaunchConditions" Sequence="both" />
+    <Launch Condition="(NOT COMMUNITY_SERVICETYPE AND NOT COMMUNITY_SERVICEIMAGE AND NOT COMMUNITY_SERVICEMARKER) OR ((Installed OR WIX_UPGRADE_DETECTED) AND COMMUNITY_SERVICEMARKER = &quot;9965C82D-FAEC-4BAE-82E8-F08759F202D3&quot; AND (COMMUNITY_SERVICEIMAGE ~= CommunityImageQuoted OR COMMUNITY_SERVICEIMAGE ~= CommunityImagePlain OR COMMUNITY_SERVICEIMAGE ~= CommunityImageExpandableQuoted OR COMMUNITY_SERVICEIMAGE ~= CommunityImageExpandablePlain))"
+            Message="An existing Tailscale service is not owned by this package. Uninstall the other Tailscale product before installing Tailscale SOCKS5 (Community)." />
+
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="CommunityFolder" Name="Tailscale SOCKS5 Community" />
+    </StandardDirectory>
+    <ComponentGroup Id="CommunityComponents" Directory="CommunityFolder">
+        <Component Id="CommunityService" Guid="{18C2CB16-4CEC-45E7-B82F-D58BF238B200}">
+          <File Id="TailscaledExe" Source="$(var.PayloadDir)\tailscaled.exe" KeyPath="yes" />
+          <ServiceInstall Id="InstallTailscaleService" Name="Tailscale" DisplayName="Tailscale SOCKS5 (Community)"
+                          Description="Connects this computer to others on the Tailscale network."
+                          Type="ownProcess" Start="auto" ErrorControl="normal" Account="LocalSystem" Vital="yes">
+            <ServiceDependency Id="Dnscache" />
+            <ServiceDependency Id="iphlpsvc" />
+            <ServiceDependency Id="netprofm" />
+            <ServiceDependency Id="WinHttpAutoProxySvc" />
+          </ServiceInstall>
+          <ServiceControl Id="ControlTailscaleService" Name="Tailscale" Start="install" Stop="both" Remove="uninstall" Wait="yes" />
+        </Component>
+        <Component><File Source="$(var.PayloadDir)\tailscale.exe" /></Component>
+        <Component><File Source="$(var.PayloadDir)\wintun.dll" /></Component>
+        <Component><File Source="$(var.PayloadDir)\INSTALL.md" /></Component>
+        <Component><File Source="$(var.PayloadDir)\BUILD-INFO.txt" /></Component>
+        <Component><File Source="$(var.PayloadDir)\LICENSE.txt" /></Component>
+        <Component><File Source="$(var.PayloadDir)\WINTUN-LICENSE.txt" /></Component>
+        <Component><File Source="$(var.PayloadDir)\THIRD-PARTY-LICENSES.zip" /></Component>
+    </ComponentGroup>
+    <Feature Id="Complete" Title="Tailscale SOCKS5 (Community)">
+      <ComponentGroupRef Id="CommunityComponents" />
+    </Feature>
+
+    <!-- The embedded helper validates state before installing/starting the
+         service, then configures recovery and stamps the SCM-owned key. -->
+    <Binary Id="RecoveryHelper" SourceFile="$(var.PayloadDir)\setrecovery.exe" />
+    <CustomAction Id="PrepareTailscaleState" BinaryRef="RecoveryHelper" ExeCommand="prepare-state"
+                  Execute="deferred" Impersonate="no" Return="check" />
+    <CustomAction Id="SetTailscaleRecovery" BinaryRef="RecoveryHelper" ExeCommand=""
+                  Execute="deferred" Impersonate="no" Return="check" />
+    <InstallUISequence>
+      <LaunchConditions After="CostFinalize" />
+    </InstallUISequence>
+    <InstallExecuteSequence>
+      <LaunchConditions After="CostFinalize" />
+      <Custom Action="PrepareTailscaleState" Before="InstallServices" Condition="$CommunityService = 3" />
+      <Custom Action="SetTailscaleRecovery" After="InstallServices" Condition="$CommunityService = 3" />
+    </InstallExecuteSequence>
+  </Package>
+</Wix>

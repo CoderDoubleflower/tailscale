@@ -5,17 +5,23 @@ package logpolicy
 
 import (
 	"context"
+	"errors"
+	"net"
 	"net/http"
 	"net/netip"
 	"os"
 	"reflect"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"tailscale.com/logtail"
 	"tailscale.com/net/dnscache"
 	"tailscale.com/net/memnet"
+	"tailscale.com/net/netns"
+	"tailscale.com/net/socks5"
 	"tailscale.com/tstest"
+	"tailscale.com/types/logger"
 )
 
 func resetLogTarget() {
@@ -176,5 +182,44 @@ func TestDialSharesDNSCache(t *testing.T) {
 	}
 	if got := lookups.Load(); got != 1 {
 		t.Errorf("got %d DNS lookups; want 1", got)
+	}
+}
+
+func TestUpstreamSOCKS5LogDial(t *testing.T) {
+	proxy, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer proxy.Close()
+	targets := make(chan string, 2)
+	srv := &socks5.Server{Logf: logger.Discard, Dialer: func(_ context.Context, _, addr string) (net.Conn, error) {
+		targets <- addr
+		return nil, errors.New("fixture rejects CONNECT")
+	}}
+	go srv.Serve(proxy)
+	t.Cleanup(func() {
+		if err := netns.ConfigureUpstreamSOCKS5FromEnv(); err != nil {
+			t.Errorf("restore SOCKS configuration: %v", err)
+		}
+	})
+	t.Setenv("TS_UPSTREAM_SOCKS5", proxy.Addr().String())
+	t.Setenv("TS_UPSTREAM_SOCKS5_AUTH_FILE", "")
+	t.Setenv("ALL_PROXY", "socks5://127.0.0.1:1")
+	if err := netns.ConfigureUpstreamSOCKS5FromEnv(); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	const target = "log.invalid:443"
+	if _, err := MakeDialFunc(nil, t.Logf)(ctx, "tcp", target); err == nil {
+		t.Fatal("dial succeeded despite proxy rejection")
+	}
+	select {
+	case got := <-targets:
+		if got != target {
+			t.Errorf("SOCKS target = %q, want %q", got, target)
+		}
+	default:
+		t.Fatal("log destination did not reach SOCKS proxy")
 	}
 }

@@ -27,6 +27,7 @@ import (
 	"tailscale.com/control/controlhttp/controlhttpcommon"
 	"tailscale.com/control/controlhttp/controlhttpserver"
 	"tailscale.com/health"
+	"tailscale.com/net/dnscache"
 	"tailscale.com/net/memnet"
 	"tailscale.com/net/netmon"
 	"tailscale.com/net/socks5"
@@ -271,6 +272,12 @@ func testControlHTTP(t *testing.T, param httpTestParam) {
 			return proxyURL, nil
 		}
 	} else {
+		// Both test listeners are IPv4 loopback. Keep the transport fixture
+		// independent of the host's resolver while retaining the TLS hostname.
+		a.DNSCache = &dnscache.Resolver{
+			SingleHost:             a.Hostname,
+			SingleHostStaticResult: []netip.Addr{netip.MustParseAddr("127.0.0.1")},
+		}
 		a.proxyFunc = func(*http.Request) (*url.URL, error) {
 			return nil, nil
 		}

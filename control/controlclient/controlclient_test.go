@@ -20,10 +20,14 @@ import (
 	"time"
 
 	"tailscale.com/control/controlknobs"
+	"tailscale.com/envknob"
+	"tailscale.com/feature"
 	"tailscale.com/health"
 	"tailscale.com/net/bakedroots"
 	"tailscale.com/net/connectproxy"
 	"tailscale.com/net/netmon"
+	"tailscale.com/net/netns"
+	"tailscale.com/net/socks5"
 	"tailscale.com/net/tsdial"
 	"tailscale.com/tailcfg"
 	"tailscale.com/tstest"
@@ -660,4 +664,125 @@ func connectProxyTo(t testing.TB, target, backendAddrPort string, reqs *atomic.I
 			Logf: t.Logf,
 		}).ServeHTTP(w, r)
 	})
+}
+
+func TestUpstreamSOCKS5Control(t *testing.T) {
+	envknob.SetenvForTest(t, "TS_FORCE_NOISE_443", "true")
+	bakedroots.ResetForTest(t, tlstest.TestRootCA())
+	bus := eventbustest.NewBus(t)
+	const target = "controlplane.tstest:443"
+	controlLn, err := tls.Listen("tcp4", "127.0.0.1:0", tlstest.ControlPlane.ServerTLSConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer controlLn.Close()
+	var keys, upgrades atomic.Int64
+	tc := &testcontrol.Server{Logf: tstest.WhileTestRunningLogger(t)}
+	controlSrv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.TLS.ServerName != string(tlstest.ControlPlane) {
+			t.Errorf("SNI = %q", r.TLS.ServerName)
+		}
+		host := r.Host
+		if h, _, err := net.SplitHostPort(host); err == nil {
+			host = h
+		}
+		if host != string(tlstest.ControlPlane) {
+			t.Errorf("Host = %q", r.Host)
+		}
+		if r.URL.Path == "/key" {
+			keys.Add(1)
+		}
+		if r.Header.Get("Upgrade") != "" {
+			upgrades.Add(1)
+		}
+		tc.ServeHTTP(w, r)
+	})}
+	defer controlSrv.Close()
+	go controlSrv.Serve(controlLn)
+	proxy, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer proxy.Close()
+	var proxyDials atomic.Int64
+	var rejectAfterKeys atomic.Int64
+	srv := &socks5.Server{Logf: logger.Discard, Dialer: func(ctx context.Context, network, addr string) (net.Conn, error) {
+		proxyDials.Add(1)
+		if addr != target {
+			t.Errorf("SOCKS target = %q, want %q", addr, target)
+			return nil, errors.New("unexpected SOCKS target")
+		}
+		if threshold := rejectAfterKeys.Load(); threshold != 0 && keys.Load() >= threshold {
+			return nil, errors.New("test proxy refused target")
+		}
+		return (&net.Dialer{}).DialContext(ctx, network, controlLn.Addr().String())
+	}}
+	go srv.Serve(proxy)
+	t.Cleanup(func() {
+		if err := netns.ConfigureUpstreamSOCKS5FromEnv(); err != nil {
+			t.Errorf("restore SOCKS configuration: %v", err)
+		}
+	})
+	t.Setenv("TS_UPSTREAM_SOCKS5", proxy.Addr().String())
+	t.Setenv("TS_UPSTREAM_SOCKS5_AUTH_FILE", "")
+	t.Setenv("ALL_PROXY", "socks5://127.0.0.1:1")
+	t.Setenv("HTTP_PROXY", "http://127.0.0.1:1")
+	t.Setenv("HTTPS_PROXY", "http://127.0.0.1:1")
+	t.Cleanup(feature.HookProxyFromEnvironment.SetForTest(func(req *http.Request) (*url.URL, error) {
+		if req.URL.String() == netmon.LoginEndpointForProxyDetermination {
+			return nil, nil // network monitor snapshot
+		}
+		t.Error("unexpected platform HTTP proxy lookup")
+		return url.Parse("http://127.0.0.1:1")
+	}))
+	if err := netns.ConfigureUpstreamSOCKS5FromEnv(); err != nil {
+		t.Fatal(err)
+	}
+	dialer := tsdial.NewDialer(netmon.NewStatic())
+	dialer.SetBus(bus)
+	dialer.SetSystemDialerForTest(func(context.Context, string, string) (net.Conn, error) {
+		t.Error("unexpected direct system dial")
+		return nil, errors.New("unexpected direct system dial")
+	})
+	machineKey := key.NewMachine()
+	newClient := func(t *testing.T) *Direct {
+		t.Helper()
+		d, err := NewDirect(Options{
+			GetMachinePrivateKey: func() (key.MachinePrivate, error) { return machineKey, nil },
+			ServerURL:            "https://" + target,
+			Hostinfo:             &tailcfg.Hostinfo{BackendLogID: "test-backend-log-id"},
+			DiscoPublicKey:       key.NewDisco().Public(),
+			Logf:                 t.Logf,
+			HealthTracker:        health.NewTracker(bus),
+			Dialer:               dialer,
+			Bus:                  bus,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { d.Close() })
+		d.dnsCache.LookupIPForTest = func(context.Context, string) ([]netip.Addr, error) {
+			t.Error("control destination resolved locally")
+			return nil, errors.New("unexpected local DNS lookup")
+		}
+		return d
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	d := newClient(t)
+	if next, err := d.TryLogin(ctx, LoginEphemeral); err != nil || next != "" {
+		t.Fatalf("TryLogin over SOCKS = %q, %v", next, err)
+	}
+	if keys.Load() == 0 || upgrades.Load() == 0 || proxyDials.Load() < 2 {
+		t.Fatalf("/key requests=%d, upgrades=%d, proxy dials=%d", keys.Load(), upgrades.Load(), proxyDials.Load())
+	}
+	rejectAfterKeys.Store(keys.Load() + 1)
+	before := proxyDials.Load()
+	if _, err := newClient(t).TryLogin(ctx, LoginEphemeral); err == nil || proxyDials.Load()-before < 2 {
+		t.Fatalf("TryLogin with proxy rejecting Noise: err=%v, proxy dials=%d", err, proxyDials.Load()-before)
+	}
+	before = proxyDials.Load()
+	if _, err := newClient(t).TryLogin(ctx, LoginEphemeral); err == nil || proxyDials.Load() <= before {
+		t.Fatalf("TryLogin with proxy rejecting /key: err=%v, proxy dials=%d", err, proxyDials.Load()-before)
+	}
 }

@@ -796,7 +796,15 @@ func (c *Conn) SendDERPPacketTo(dstKey key.NodePublic, regionID tailcfg.DERPRegi
 // to only using TCP port 443 outbound. If true, no UDP is allowed,
 // no STUN checks are performend, etc.
 func (c *Conn) SetOnlyTCP443(v bool) {
-	c.onlyTCP443.Store(v)
+	if c.upstreamSOCKS == nil {
+		c.onlyTCP443.Store(v)
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.onlyTCP443.Swap(v) != v && !c.closed {
+		c.restartSOCKSUDPLocked()
+	}
 }
 
 // SetDERPMap controls which (if any) DERP servers are used.

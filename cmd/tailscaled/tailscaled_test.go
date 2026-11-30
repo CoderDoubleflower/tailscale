@@ -4,11 +4,18 @@
 package main // import "tailscale.com/cmd/tailscaled"
 
 import (
+	"context"
+	"errors"
 	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"tailscale.com/envknob"
+	"tailscale.com/feature/buildfeatures"
 	"tailscale.com/ipn"
 	"tailscale.com/net/netmon"
 	"tailscale.com/tsd"
@@ -137,6 +144,48 @@ func TestIsPortableStore(t *testing.T) {
 			got := isPortableStore(tt.path)
 			if got != tt.want {
 				t.Errorf("isPortableStore(%q) = %v, want %v", tt.path, got, tt.want)
+			}
+		})
+	}
+}
+
+func TestUpstreamSOCKS5WindowsStartup(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("Windows service startup")
+	}
+	if mode := os.Getenv("TAILSCALED_TEST_SOCKS_STARTUP"); mode != "" {
+		os.Args = []string{"tailscaled"}
+		if mode == "subprocess" {
+			os.Args = append(os.Args, "/subproc", "test-log-id")
+		} else {
+			os.Args = append(os.Args, "-version")
+		}
+		main()
+		t.Fatal("main returned with invalid SOCKS configuration")
+	}
+	stateDir := t.TempDir()
+	envFile := filepath.Join(stateDir, "tailscaled-env.txt")
+	if err := os.WriteFile(envFile, []byte("TS_UPSTREAM_SOCKS5=redact-marker.invalid:1080\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, mode := range []string{"parent", "subprocess"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestUpstreamSOCKS5WindowsStartup$")
+			cmd.Env = append(os.Environ(), "TAILSCALED_TEST_SOCKS_STARTUP="+mode,
+				"TS_DEBUG_ENV_FILE="+envFile, "TS_UPSTREAM_SOCKS5=", "TS_BE_CLI=false",
+				"ProgramData="+stateDir, "LOCALAPPDATA="+stateDir)
+			wantErr := "TS_UPSTREAM_SOCKS5 must be a numeric unicast"
+			if !buildfeatures.HasOutboundProxy {
+				wantErr = "TS_UPSTREAM_SOCKS5 is unsupported in this build"
+			}
+			out, err := cmd.CombinedOutput()
+			var exit *exec.ExitError
+			if !errors.As(err, &exit) || exit.ExitCode() != 1 ||
+				!strings.Contains(string(out), wantErr) ||
+				strings.Contains(string(out), "redact-marker") || strings.Contains(string(out), "subproc mode:") {
+				t.Fatalf("startup error=%v, output=%q", err, out)
 			}
 		})
 	}

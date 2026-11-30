@@ -10,3 +10,5 @@ package magicsock
 func shouldRebind(err error) (ok bool, reason string) {
 	return false, ""
 }
+
+func isAddrInUse(error) bool { return false }

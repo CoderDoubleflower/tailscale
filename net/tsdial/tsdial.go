@@ -547,6 +547,7 @@ func (d *Dialer) logf(format string, args ...any) {
 // SetSystemDialer sets an alternate function to use for SystemDial.
 // It must be called before d is first used. If it is not set, host
 // network dials use a [netns.Dialer] constructed from the network monitor.
+// Explicit upstream SOCKS5 takes precedence over this override.
 func (d *Dialer) SetSystemDialer(fn netx.DialFunc) {
 	d.sysDial = fn
 }
@@ -581,7 +582,12 @@ func (d *Dialer) SystemDial(ctx context.Context, network, addr string) (net.Conn
 
 	var c net.Conn
 	var err error
-	if d.sysDial != nil {
+	if netns.UpstreamSOCKS5Enabled() {
+		if d.netMon == nil {
+			return nil, errors.New("upstream SOCKS5 SystemDial requires a network monitor")
+		}
+		c, err = netns.NewDialer(d.logf, d.netMon).DialContext(ctx, network, addr)
+	} else if d.sysDial != nil {
 		c, err = d.sysDial(ctx, network, addr)
 	} else {
 		d.netnsDialerOnce.Do(func() {

@@ -7,6 +7,7 @@ package magicsock
 
 import (
 	"errors"
+	"runtime"
 	"syscall"
 
 	"tailscale.com/net/neterror"
@@ -30,4 +31,9 @@ func shouldRebind(err error) (ok bool, reason string) {
 		return true, "operation-not-permitted"
 	}
 	return false, ""
+}
+
+func isAddrInUse(err error) bool {
+	const wsaAddrInUse = syscall.Errno(10048)
+	return errors.Is(err, syscall.EADDRINUSE) || (runtime.GOOS == "windows" && errors.Is(err, wsaAddrInUse))
 }

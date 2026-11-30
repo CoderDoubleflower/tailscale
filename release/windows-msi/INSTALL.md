@@ -1,0 +1,81 @@
+# Tailscale SOCKS5 (Community) for Windows
+
+This independent, unsigned Windows x64 prerelease includes the open-source
+`tailscaled` service, `tailscale` CLI, and Wintun. Use the CLI for login and
+administration. The official Tailscale tray app and automatic client updates
+are absent. `BUILD-INFO.txt` identifies the package version, Tailscale code
+version, source commit, and toolchain. Verify the MSI SHA-256 against
+`SHA256SUMS` before installing.
+
+## Install and log in
+
+The MSI installs for all users in `%ProgramFiles%\Tailscale SOCKS5 Community`
+and starts the `Tailscale` service under LocalSystem. The service name is
+shared with other Tailscale distributions. If the installer reports a service
+conflict, uninstall the other distribution using its own uninstaller first.
+The MSI leaves system PATH untouched. In an elevated PowerShell, use the
+installed CLI by absolute path:
+
+```powershell
+$ts = Join-Path $env:ProgramFiles 'Tailscale SOCKS5 Community\tailscale.exe'
+& $ts version --daemon
+& $ts up
+```
+
+Follow the login URL from `tailscale up`. For removal or repair, select
+**Tailscale SOCKS5 (Community)** in Windows Installed apps, or use `msiexec`
+with the original MSI. Newer community packages replace older ones. Removal
+keeps `%ProgramData%\Tailscale` (including configuration, state and
+credentials) and leaves the shared Wintun driver in place. Existing state may
+be reused if you switch distributions or reinstall. Review it before starting
+another distribution if you want to keep the installations' identities separate.
+
+The installer checks the state directory and `tailscaled-env.txt` before
+starting the service. It creates a missing directory with a protected ACL
+for SYSTEM and Administrators. It preserves existing secure state. If this
+check fails, save the MSI log with `/L*V install.log`. Inspect the directory
+and environment file in **Properties → Security → Advanced**. The directory
+must disable inheritance. Assign ownership to SYSTEM or the built-in
+Administrators group, and restrict write access to those principals. If the
+path is a junction or symbolic link, or the environment file was hard-linked,
+have an administrator restore a regular directory or file from a trusted
+backup. Review any previously writable configuration and restore trusted
+settings before retrying. Keep a secure backup of existing state and credentials.
+
+## Configure the daemon's upstream SOCKS5 proxy
+
+Open `%ProgramData%\Tailscale\tailscaled-env.txt` as an administrator. Add or
+update the setting below without overwriting unrelated settings. Replace the
+loopback example with the numeric IP and port of your own proxy. Omit or
+clear the setting to use the daemon's default outbound behavior.
+
+```ini
+TS_UPSTREAM_SOCKS5=127.0.0.1:1080
+```
+
+If the proxy requires username/password authentication, add
+`TS_UPSTREAM_SOCKS5_AUTH_FILE=C:\ProgramData\Tailscale\proxy-auth.json`.
+Use an absolute path and leave the value unquoted, even if it contains spaces.
+Before putting real credentials in the UTF-8 JSON file, restrict its Windows
+ACL to SYSTEM and authorized administrators. Keep the environment file and
+its containing directory writable only by trusted administrators and SYSTEM.
+After creating `tailscaled-env.txt` from an elevated PowerShell, assign it to
+the built-in Administrators group if its owner is your individual account.
+
+```powershell
+$envFile = Join-Path $env:ProgramData 'Tailscale\tailscaled-env.txt'
+icacls.exe $envFile /setowner '*S-1-5-32-544'
+```
+
+```json
+{"username":"example-user","password":"example-password"}
+```
+
+Restart the service with `Restart-Service Tailscale` in elevated PowerShell.
+SOCKS5 username/password authentication does not encrypt the credentials on
+its own. Use a local proxy or a trusted network path. This setting covers the
+daemon's control, DERP and log upload TCP paths, and selected IPv4 UDP paths
+via SOCKS5 UDP ASSOCIATE. Proxy UDP support, NAT and the remote peer affect
+whether peer traffic can connect directly. The package smoke test runs without
+an account and checks local installation and LocalAPI. See the source tree's
+`docs/upstream-socks5.md` for the detailed data path boundaries.

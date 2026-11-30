@@ -100,8 +100,8 @@ func Listener(logf logger.Logf, netMon *netmon.Monitor) *net.ListenConfig {
 
 // NewDialer returns a new Dialer using a net.Dialer with its ControlContext
 // hook func initialized as necessary to run in a logical network
-// namespace that doesn't route back into Tailscale. It also handles
-// using a SOCKS if configured in the environment with ALL_PROXY.
+// namespace that doesn't route back into Tailscale. The explicit upstream
+// SOCKS5 configuration takes precedence over ALL_PROXY.
 func NewDialer(logf logger.Logf, netMon *netmon.Monitor) Dialer {
 	if netMon == nil {
 		panic("netns.NewDialer called with nil netMon")
@@ -117,7 +117,7 @@ func NewDialer(logf logger.Logf, netMon *netmon.Monitor) Dialer {
 // FromDialer panics if d.Control is non-nil; use ControlContext instead, even
 // when netns is disabled.
 //
-// FromDialer modifies d and may wrap it to use SOCKS if configured by ALL_PROXY.
+// FromDialer modifies d and may wrap it to use SOCKS.
 // The hooks apply to the underlying socket (to the proxy when using SOCKS).
 // When netns is disabled, d gets no namespace setup but may still be wrapped
 // to use SOCKS.
@@ -133,6 +133,9 @@ func FromDialer(logf logger.Logf, netMon *netmon.Monitor, d *net.Dialer) Dialer 
 	// back into themselves, may still need to honor ALL_PROXY.
 	if !disabled.Load() {
 		setNamespaceControl(d, control(logf, netMon))
+	}
+	if proxyDialer := explicitUpstreamDialer(d); proxyDialer != nil {
+		return proxyDialer
 	}
 	if wrapDialer != nil {
 		return wrapDialer(d)

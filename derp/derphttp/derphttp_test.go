@@ -22,6 +22,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -30,12 +31,18 @@ import (
 	"tailscale.com/derp/derphttp"
 	"tailscale.com/derp/derpserver"
 	"tailscale.com/feature"
+	"tailscale.com/net/bakedroots"
+	"tailscale.com/net/dnscache"
 	"tailscale.com/net/memnet"
 	"tailscale.com/net/netmon"
+	"tailscale.com/net/netns"
 	"tailscale.com/net/netx"
+	"tailscale.com/net/socks5"
 	"tailscale.com/tailcfg"
 	"tailscale.com/tstest"
+	"tailscale.com/tstest/tlstest"
 	"tailscale.com/types/key"
+	"tailscale.com/types/logger"
 )
 
 func TestSendRecv(t *testing.T) {
@@ -743,5 +750,131 @@ func TestConnectThroughProxyHonorsDERPPort(t *testing.T) {
 
 	if got, want := <-targets, fmt.Sprintf("127.0.0.1:%d", derpPort); got != want {
 		t.Errorf("proxy CONNECT target = %q, want %q", got, want)
+	}
+}
+
+func TestUpstreamSOCKS5DERP(t *testing.T) {
+	t.Run("dns", func(t *testing.T) { testUpstreamSOCKS5DERP(t, string(tlstest.Derper), false) })
+	t.Run("ipv6_literal", func(t *testing.T) { testUpstreamSOCKS5DERP(t, "2001:db8::42", true) })
+}
+
+func testUpstreamSOCKS5DERP(t *testing.T, host string, ipv6Literal bool) {
+	t.Helper()
+	bakedroots.ResetForTest(t, tlstest.TestRootCA())
+	wantSNI := host
+	if ipv6Literal {
+		wantSNI = "" // TLS omits SNI for IP literals.
+	}
+	server := derpserver.New(key.NewNode(), t.Logf)
+	defer server.Close()
+	var wantHost string
+	serve := derpserver.Handler(server)
+	backend := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.TLS.ServerName != wantSNI || r.Host != wantHost {
+			t.Errorf("DERP SNI=%q Host=%q, want %q and %q", r.TLS.ServerName, r.Host, wantSNI, wantHost)
+		}
+		serve.ServeHTTP(w, r)
+	}))
+	backend.TLS = tlstest.Derper.ServerTLSConfig()
+	port := backend.Listener.Addr().(*net.TCPAddr).Port
+	if ipv6Literal {
+		port = 443 // Test the default HTTPS port with an IPv6 HTTP authority.
+	}
+	wantTarget := net.JoinHostPort(host, strconv.Itoa(port))
+	wantHost = wantTarget
+	if ipv6Literal {
+		wantHost = "[" + host + "]"
+	}
+	backend.StartTLS()
+	defer backend.Close()
+	proxy, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer proxy.Close()
+	var proxyDials atomic.Int64
+	var reject atomic.Bool
+	srv := &socks5.Server{Logf: logger.Discard, Dialer: func(ctx context.Context, network, addr string) (net.Conn, error) {
+		proxyDials.Add(1)
+		if addr != wantTarget {
+			t.Errorf("DERP SOCKS target = %q, want %q", addr, wantTarget)
+			return nil, errors.New("unexpected target")
+		}
+		if reject.Load() {
+			return nil, errors.New("fixture rejects CONNECT")
+		}
+		return (&net.Dialer{}).DialContext(ctx, network, backend.Listener.Addr().String())
+	}}
+	go srv.Serve(proxy)
+	t.Cleanup(func() {
+		if err := netns.ConfigureUpstreamSOCKS5FromEnv(); err != nil {
+			t.Errorf("restore SOCKS configuration: %v", err)
+		}
+	})
+	t.Setenv("TS_UPSTREAM_SOCKS5", proxy.Addr().String())
+	t.Setenv("TS_UPSTREAM_SOCKS5_AUTH_FILE", "")
+	t.Setenv("ALL_PROXY", "socks5://127.0.0.1:1")
+	t.Setenv("HTTPS_PROXY", "http://127.0.0.1:1")
+	t.Cleanup(feature.HookProxyFromEnvironment.SetForTest(func(req *http.Request) (*url.URL, error) {
+		if req.URL.String() == netmon.LoginEndpointForProxyDetermination {
+			return nil, nil // network monitor snapshot
+		}
+		t.Error("unexpected DERP HTTP proxy lookup")
+		return url.Parse("http://127.0.0.1:1")
+	}))
+	if err := netns.ConfigureUpstreamSOCKS5FromEnv(); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	netMon := netmon.NewStatic()
+	newURLClient := func() *derphttp.Client {
+		c, err := derphttp.NewClient(key.NewNode(), "https://"+wantTarget+"/derp", t.Logf, netMon)
+		if err != nil {
+			t.Fatal(err)
+		}
+		c.DNSCache = &dnscache.Resolver{SingleHost: host}
+		c.SetURLDialer(func(context.Context, string, string) (net.Conn, error) {
+			t.Error("unexpected direct URL dial")
+			return nil, errors.New("unexpected direct URL dial")
+		})
+		return c
+	}
+	region := &tailcfg.DERPRegion{RegionID: 1, RegionCode: "test", Nodes: []*tailcfg.DERPNode{{
+		Name: "1a", RegionID: 1, HostName: host, DERPPort: port,
+	}}}
+	if ipv6Literal {
+		region.Nodes[0].DERPPort = 0
+		region.Nodes[0].CertName = string(tlstest.Derper)
+	}
+	newRegionClient := func() *derphttp.Client {
+		return derphttp.NewRegionClient(key.NewNode(), t.Logf, netMon, func() *tailcfg.DERPRegion { return region })
+	}
+	clients := []func() *derphttp.Client{newRegionClient}
+	if !ipv6Literal {
+		clients = append(clients, newURLClient)
+	}
+	for _, newClient := range clients {
+		c := newClient()
+		err := c.Connect(ctx)
+		c.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got, want := proxyDials.Load(), int64(len(clients)); got != want {
+		t.Fatalf("successful proxy dials = %d, want %d", got, want)
+	}
+	reject.Store(true)
+	for _, newClient := range clients {
+		c := newClient()
+		err := c.Connect(ctx)
+		c.Close()
+		if err == nil {
+			t.Fatal("DERP connected despite rejected CONNECT")
+		}
+	}
+	if got, want := proxyDials.Load(), 2*int64(len(clients)); got != want {
+		t.Fatalf("total proxy dials = %d, want %d", got, want)
 	}
 }

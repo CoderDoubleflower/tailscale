@@ -814,6 +814,8 @@ var logDNSCache = &dnscache.Resolver{
 //   - If TLS connection fails, try again using LetsEncrypt's built-in root certificate,
 //     for the benefit of older OS platforms which might not include it.
 //
+// With explicit upstream SOCKS5, the proxy resolves the destination hostname.
+//
 // The netMon parameter is optional. It should be specified in environments where
 // Tailscaled is manipulating the routing table.
 func MakeDialFunc(netMon *netmon.Monitor, logf logger.Logf) netx.DialFunc {
@@ -824,6 +826,9 @@ func MakeDialFunc(netMon *netmon.Monitor, logf logger.Logf) netx.DialFunc {
 		Timeout:   30 * time.Second,
 		KeepAlive: netknob.PlatformTCPKeepAlive(),
 	})
+	if netns.UpstreamSOCKS5Enabled() {
+		return nd.DialContext
+	}
 	return makeDialFunc(nd.DialContext, netMon, logf)
 }
 
@@ -935,7 +940,11 @@ func (opts TransportOptions) New() http.RoundTripper {
 		tr.TLSClientConfig = opts.TLSClientConfig.Clone()
 	}
 
-	if buildfeatures.HasUseProxy {
+	if netns.UpstreamSOCKS5Enabled() {
+		tr.Proxy = nil
+		tr.DialTLS = nil
+		tr.DialTLSContext = nil
+	} else if buildfeatures.HasUseProxy {
 		tr.Proxy = feature.HookProxyFromEnvironment.GetOrNil()
 		if set, ok := feature.HookProxySetTransportGetProxyConnectHeader.GetOk(); ok {
 			set(tr)

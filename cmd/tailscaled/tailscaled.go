@@ -204,6 +204,11 @@ func main() {
 		return
 	}
 	envknob.ApplyDiskConfig()
+	// Install the same outbound policy for the Windows service and its child
+	// before either can initialize log uploads or start the engine.
+	if err := netns.ConfigureUpstreamSOCKS5FromEnv(); err != nil {
+		log.Fatal(err)
+	}
 	applyIntegrationTestEnvKnob()
 
 	defaultVerbosity := envknob.RegisterInt("TS_LOG_VERBOSITY")

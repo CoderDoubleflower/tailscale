@@ -238,6 +238,9 @@ type Client struct {
 	// SendPacket is required to send a packet to the specified address. For
 	// convenience it shares a signature with WriteToUDPAddrPort.
 	SendPacket func([]byte, netip.AddrPort) (int, error)
+	// ProxyUDP limits embedded probing to IPv4 STUN carried by SendPacket
+	// and DERP HTTPS carried by the configured upstream SOCKS5 proxy.
+	ProxyUDP bool
 
 	// SkipExternalNetwork controls whether the client should not try
 	// to reach things other than localhost. This is set to true
@@ -795,6 +798,9 @@ type GetReportOpts struct {
 	OnlyTCP443 bool
 	// OnlySTUN constrains netcheck reporting to STUN measurements over UDP.
 	OnlySTUN bool
+	// SendPacket, if non-nil, overrides Client.SendPacket for this report.
+	// It lets the caller pin all probes to a single UDP association.
+	SendPacket func([]byte, netip.AddrPort) (int, error)
 }
 
 // getLastDERPActivity calls o.GetLastDERPActivity if both o and
@@ -911,7 +917,7 @@ func (c *Client) GetReport(ctx context.Context, dm *tailcfg.DERPMap, opts *GetRe
 		c.curState = nil
 	}()
 
-	if runtime.GOOS == "js" || runtime.GOOS == "tamago" || (runtime.GOOS == "plan9" && hostinfo.IsInVM86()) {
+	if !c.ProxyUDP && (runtime.GOOS == "js" || runtime.GOOS == "tamago" || (runtime.GOOS == "plan9" && hostinfo.IsInVM86())) {
 		if onlySTUN {
 			return nil, errors.New("platform is restricted to HTTP, but OnlySTUN is set in opts")
 		}
@@ -921,17 +927,20 @@ func (c *Client) GetReport(ctx context.Context, dm *tailcfg.DERPMap, opts *GetRe
 		return c.finishAndStoreReport(rs, dm), nil
 	}
 
-	ifState := c.NetMon.InterfaceState()
-
-	// See if IPv6 works at all, or if it's been hard disabled at the
-	// OS level.
-	v6udp, err := nettype.MakePacketListenerWithNetIP(netns.Listener(c.logf, c.NetMon)).ListenPacket(ctx, "udp6", "[::1]:0")
-	if err == nil {
-		rs.report.OSHasIPv6 = true
-		v6udp.Close()
+	var ifState *netmon.State
+	if c.ProxyUDP {
+		// The SOCKS relay, irrespective of the local link family, carries
+		// inner IPv4 UDP. Do not open a native UDP socket to check IPv6.
+		ifState = &netmon.State{HaveV4: true}
+	} else {
+		ifState = c.NetMon.InterfaceState()
+		v6udp, err := nettype.MakePacketListenerWithNetIP(netns.Listener(c.logf, c.NetMon)).ListenPacket(ctx, "udp6", "[::1]:0")
+		if err == nil {
+			rs.report.OSHasIPv6 = true
+			v6udp.Close()
+		}
 	}
-
-	if !c.SkipExternalNetwork && c.PortMapper != nil {
+	if !c.ProxyUDP && !c.SkipExternalNetwork && c.PortMapper != nil {
 		rs.waitPortMap.Add(1)
 		go rs.probePortMapServices()
 	}
@@ -948,7 +957,7 @@ func (c *Client) GetReport(ctx context.Context, dm *tailcfg.DERPMap, opts *GetRe
 	// it's unnecessary.
 	captivePortalDone := syncs.ClosedChan()
 	captivePortalStop := func() {}
-	if buildfeatures.HasCaptivePortal && !rs.incremental && !onlySTUN {
+	if !c.ProxyUDP && buildfeatures.HasCaptivePortal && !rs.incremental && !onlySTUN {
 		if start, ok := HookStartCaptivePortalDetection.GetOk(); ok {
 			captivePortalDone, captivePortalStop = start(ctx, c, dm, preferredDERP, func(found bool) {
 				rs.report.CaptivePortal.Set(found)
@@ -991,7 +1000,7 @@ func (c *Client) GetReport(ctx context.Context, dm *tailcfg.DERPMap, opts *GetRe
 		captivePortalStop()
 	}
 
-	if !c.SkipExternalNetwork && c.PortMapper != nil {
+	if !c.ProxyUDP && !c.SkipExternalNetwork && c.PortMapper != nil {
 		rs.waitPortMap.Wait()
 		c.vlogf("portMap done")
 	}
@@ -1012,7 +1021,7 @@ func (c *Client) GetReport(ctx context.Context, dm *tailcfg.DERPMap, opts *GetRe
 			// Without UDP to peers, DERP is our only transport and its
 			// latency is measured over HTTPS alone; ICMP is not worth
 			// linking in just for that.
-			if buildfeatures.HasUDPTransport && (opts == nil || !opts.OnlyTCP443) {
+			if !c.ProxyUDP && buildfeatures.HasUDPTransport && (opts == nil || !opts.OnlyTCP443) {
 				// Kick off ICMP in parallel to HTTPS checks; we don't
 				// reuse the same WaitGroup for those probes because we
 				// need to close the underlying Pinger after a timeout
@@ -1152,6 +1161,9 @@ func (c *Client) measureHTTPSLatency(ctx context.Context, reg *tailcfg.DERPRegio
 	defer cancel()
 
 	var ip netip.Addr
+	if c.ProxyUDP && !netns.UpstreamSOCKS5Enabled() {
+		return 0, ip, errors.New("netcheck: upstream SOCKS5 is not configured")
+	}
 
 	dc := derphttp.NewNetcheckClient(c.logf, c.NetMon)
 	defer dc.Close()
@@ -1164,12 +1176,14 @@ func (c *Client) measureHTTPSLatency(ctx context.Context, reg *tailcfg.DERPRegio
 	}
 	defer tcpConn.Close()
 
-	if ta, ok := tlsConn.RemoteAddr().(*net.TCPAddr); ok {
-		ip, _ = netip.AddrFromSlice(ta.IP)
-		ip = ip.Unmap()
-	}
-	if ip == (netip.Addr{}) {
-		return 0, ip, fmt.Errorf("no unexpected RemoteAddr %#v", tlsConn.RemoteAddr())
+	if !c.ProxyUDP {
+		if ta, ok := tlsConn.RemoteAddr().(*net.TCPAddr); ok {
+			ip, _ = netip.AddrFromSlice(ta.IP)
+			ip = ip.Unmap()
+		}
+		if !ip.IsValid() {
+			return 0, ip, fmt.Errorf("unexpected RemoteAddr %#v", tlsConn.RemoteAddr())
+		}
 	}
 
 	connc := make(chan *tls.Conn, 1)
@@ -1633,7 +1647,11 @@ func (rs *reportState) runProbe(ctx context.Context, dm *tailcfg.DERPMap, probe 
 	}
 	rs.mu.Unlock()
 
-	if rs.c.SendPacket == nil {
+	sendPacket := c.SendPacket
+	if rs.opts != nil && rs.opts.SendPacket != nil {
+		sendPacket = rs.opts.SendPacket
+	}
+	if sendPacket == nil {
 		rs.mu.Lock()
 		rs.report.IPv4CanSend = false
 		rs.report.IPv6CanSend = false
@@ -1650,7 +1668,7 @@ func (rs *reportState) runProbe(ctx context.Context, dm *tailcfg.DERPMap, probe 
 		panic("bad probe proto " + fmt.Sprint(probe.proto))
 	}
 
-	n, err := rs.c.SendPacket(req, addr)
+	n, err := sendPacket(req, addr)
 	if n == len(req) && err == nil || neterror.TreatAsLostUDP(err) {
 		rs.mu.Lock()
 		switch probe.proto {
@@ -1679,6 +1697,20 @@ func (c *Client) nodeAddrPort(ctx context.Context, n *tailcfg.DERPNode, port int
 	}
 	if port == 0 {
 		port = 3478
+	}
+	if c.ProxyUDP {
+		if proto != probeIPv4 {
+			return zero, false
+		}
+		// The packet interface takes a numeric address. Skip hostname-only
+		// STUN targets instead of querying the host resolver directly.
+		for _, candidate := range []string{n.STUNTestIP, n.IPv4, n.HostName} {
+			ip, _ := netip.ParseAddr(candidate)
+			if ip.Is4() {
+				return netip.AddrPortFrom(ip, uint16(port)), true
+			}
+		}
+		return zero, false
 	}
 	if n.STUNTestIP != "" {
 		ip, err := netip.ParseAddr(n.STUNTestIP)
