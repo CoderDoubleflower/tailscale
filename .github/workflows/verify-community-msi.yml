@@ -7,13 +7,13 @@ permissions:
   contents: read
 concurrency:
   group: validate-community-msi-0.1.1
-  cancel-in-progress: false
+  cancel-in-progress: true
 env:
-  SOURCE_COMMIT: 'd7271e0f042d2010d2172bd044a19152bf1730dd'
+  SOURCE_COMMIT: 'd84e82c79551e97c19bf6807cef9d9f33391d8ab'
 jobs:
   verify:
     runs-on: windows-2022
-    timeout-minutes: 40
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
         with:
