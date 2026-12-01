@@ -1,0 +1,74 @@
+name: Build and test the community MSI artifact
+on:
+  push:
+    branches: ['ci/verify-community-msi-0.1.1']
+    paths: ['.github/workflows/test-community-msi-artifact.yml']
+permissions:
+  contents: read
+env:
+  SOURCE_COMMIT: 'd7271e0f042d2010d2172bd044a19152bf1730dd'
+jobs:
+  package:
+    runs-on: windows-2022
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: ${{ env.SOURCE_COMMIT }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Compile and package version 0.1.1
+        shell: pwsh
+        run: |
+          dotnet tool install wix --version 4.0.6 --tool-path "$env:RUNNER_TEMP/community-wix" --source https://api.nuget.org/v3/index.json
+          ./release/windows-msi/Build-Msi.ps1 -Version 0.1.1 -ExpectedCommit $env:SOURCE_COMMIT -WorkRoot "$env:RUNNER_TEMP/community-package" -WixPath "$env:RUNNER_TEMP/community-wix/wix.exe"
+          Get-Content "$env:RUNNER_TEMP/community-package/assets/SHA256SUMS"
+      - uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f
+        with:
+          name: tailscale-socks5-0.1.1-windows-amd64
+          path: ${{ runner.temp }}/community-package/assets/
+          if-no-files-found: error
+  install:
+    needs: package
+    runs-on: windows-2022
+    timeout-minutes: 12
+    steps:
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with:
+          name: tailscale-socks5-0.1.1-windows-amd64
+          path: candidate
+      - name: Verify the public checksum, native clean install, service and config ACL
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $msi = (Get-Item 'candidate/tailscale-socks5-0.1.1-windows-amd64.msi').FullName
+          $hash = (Get-FileHash -LiteralPath $msi).Hash.ToLowerInvariant()
+          if (!(Get-Content 'candidate/SHA256SUMS').Contains("$hash  tailscale-socks5-0.1.1-windows-amd64.msi")) { throw 'MSI checksum mismatch' }
+          if (!(Get-Content 'candidate/BUILD-INFO.txt').Contains("Source commit: $env:SOURCE_COMMIT")) { throw 'Wrong source' }
+          $state = Join-Path $env:ProgramData Tailscale
+          if ((Get-Service Tailscale -ErrorAction SilentlyContinue) -or (Test-Path $state)) { throw 'Expected a clean runner' }
+          $log = Join-Path $env:RUNNER_TEMP 'candidate-install.log'
+          $p = Start-Process msiexec.exe -ArgumentList "/i `"$msi`" /qn /norestart /L*V! `"$log`"" -PassThru
+          if (!$p.WaitForExit(120000) -or $p.ExitCode -ne 0) { throw 'Clean MSI install failed' }
+          if ((Get-Service Tailscale).Status -ne 'Running') { throw 'Service did not start' }
+          $cfg = Join-Path $state 'tailscaled-env.txt'
+          $acl = Get-Acl -LiteralPath $cfg
+          if ((Get-Item -LiteralPath $cfg).Length -ne 0 -or !$acl.AreAccessRulesProtected -or $acl.GetOwner([Security.Principal.SecurityIdentifier]).Value -ne 'S-1-5-18') { throw 'Incorrect seeded config or permissions' }
+          $cli = Join-Path $env:ProgramFiles 'Tailscale SOCKS5 Community/tailscale.exe'
+          $deadline = [datetime]::UtcNow.AddSeconds(60)
+          do {
+            $v = & $cli version --json --daemon
+            if ($LASTEXITCODE -eq 0) {
+              $v = ($v -join "`n") | ConvertFrom-Json
+              if ($v.gitCommit -eq $env:SOURCE_COMMIT -and $v.daemonLong -eq $v.long) { break }
+            }
+            Start-Sleep 2
+          } while ([datetime]::UtcNow -lt $deadline)
+          if ([datetime]::UtcNow -ge $deadline) { throw 'LocalAPI source/version mismatch' }
+          Write-Host "Verified clean install and daemon for MSI SHA-256 $hash"
+      - uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f
+        if: ${{ always() }}
+        with:
+          name: candidate-clean-install-log
+          path: ${{ runner.temp }}/candidate-install.log
+          if-no-files-found: ignore
