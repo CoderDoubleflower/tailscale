@@ -1,0 +1,148 @@
+name: Windows official tray MSI 0.1.3
+on:
+  push:
+    branches: ['ci/verify-official-tray-msi']
+    paths: ['.github/workflows/verify-official-tray-msi.yml']
+permissions:
+  contents: read
+  actions: read
+env:
+  SOURCE_COMMIT: '49890e221ea9fda5fb860d86c911f08038985ace'
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: ${{ env.SOURCE_COMMIT }}
+          fetch-depth: 0
+          persist-credentials: false
+      - shell: pwsh
+        name: Build the x64 MSI from the exact fork commit
+        run: |
+          dotnet tool install wix --version 4.0.6 --tool-path "$env:RUNNER_TEMP/wix" --source https://api.nuget.org/v3/index.json
+          ./release/windows-msi/Build-Msi.ps1 -Version 0.1.3 -ExpectedCommit $env:SOURCE_COMMIT -WorkRoot "$env:RUNNER_TEMP/build" -WixPath "$env:RUNNER_TEMP/wix/wix.exe" -SmokeUpgrade
+          $t=Get-Content "$env:RUNNER_TEMP/build/test-input.json" -Raw | ConvertFrom-Json
+          $testDir=New-Item -Type Directory "$env:RUNNER_TEMP/lifecycle-input"
+          Copy-Item $t.previousMsi "$testDir/previous.msi"
+          Copy-Item "$env:RUNNER_TEMP/build/test-input.json" $testDir
+          Get-Content "$env:RUNNER_TEMP/build/assets/SHA256SUMS"
+      - uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f
+        with:
+          name: tailscale-socks5-0.1.3-windows-amd64
+          path: ${{ runner.temp }}/build/assets/
+          if-no-files-found: error
+      - uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f
+        with:
+          name: lifecycle-fixture
+          path: ${{ runner.temp }}/lifecycle-input/
+          retention-days: 1
+  desktop:
+    needs: build
+    runs-on: windows-2022
+    timeout-minutes: 9
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: ${{ env.SOURCE_COMMIT }}
+          persist-credentials: false
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with:
+          name: tailscale-socks5-0.1.3-windows-amd64
+          path: package
+      - name: Install interactively from the network and exercise the signed GUI and SOCKS5 service
+        shell: pwsh
+        run: ./release/windows-msi/Test-Tray.ps1 -Package (Get-Item package/*.msi).FullName -LogDirectory "$env:RUNNER_TEMP/desktop"
+      - uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f
+        if: always()
+        with:
+          name: desktop-logs
+          path: ${{ runner.temp }}/desktop/
+          if-no-files-found: ignore
+  lifecycle:
+    needs: build
+    runs-on: windows-2022
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: ${{ env.SOURCE_COMMIT }}
+          persist-credentials: false
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with:
+          name: tailscale-socks5-0.1.3-windows-amd64
+          path: package
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with:
+          name: lifecycle-fixture
+          path: fixture
+      - name: Test local vendor media, rollback, repair, uninstall and protected state
+        shell: pwsh
+        run: |
+          $vendor='tailscale-setup-1.104.7-amd64.msi'
+          Invoke-WebRequest "https://pkgs.tailscale.com/stable/$vendor" -OutFile "fixture/$vendor"
+          Copy-Item "fixture/$vendor" package/
+          $w=New-Item -Type Directory "$env:RUNNER_TEMP/lifecycle"
+          $t=Get-Content fixture/test-input.json -Raw | ConvertFrom-Json
+          $t.msi=(Resolve-Path package/tailscale-socks5-0.1.3-windows-amd64.msi).Path
+          $t.previousMsi=(Resolve-Path fixture/previous.msi).Path
+          $t | ConvertTo-Json -Depth 4 | Set-Content "$w/test-input.json"
+          ./release/windows-msi/Test-Msi.ps1 -WorkRoot $w.FullName
+      - uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f
+        if: always()
+        with:
+          name: lifecycle-logs
+          path: ${{ runner.temp }}/lifecycle/logs/
+          if-no-files-found: ignore
+  migration:
+    needs: build
+    runs-on: windows-2022
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with:
+          name: tailscale-socks5-0.1.3-windows-amd64
+          path: new
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with:
+          run-id: 46579171973
+          github-token: ${{ github.token }}
+          name: tailscale-socks5-0.1.2-windows-amd64
+          path: old
+      - name: Reject incorrect vendor media, restore 0.1.2, then upgrade it to the official GUI
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          $logs=New-Item -Type Directory "$env:RUNNER_TEMP/migration"
+          function RunMsi($op,$msi,$label,$expected) {
+            $p=Start-Process msiexec.exe -ArgumentList ('{0} "{1}" /qn /norestart /L*V! "{2}/{3}.log"' -f $op,$msi,$logs.FullName,$label) -PassThru
+            if (!$p.WaitForExit(150000) -or $p.ExitCode -notin $expected) { throw "$label failed ($($p.ExitCode))" }
+            Write-Host "$label returned $($p.ExitCode)"
+          }
+          $old=(Get-Item old/*.msi).FullName
+          if ((Get-FileHash $old).Hash -ne 'a098fb8f001af9b5b1a44016de6e4b9263752aebb141a15e2d6016cd812fc511') { throw 'Wrong original 0.1.2 MSI' }
+          $new=(Get-Item new/*.msi).FullName
+          $dir=Join-Path $env:ProgramFiles 'Tailscale'
+          $state=Join-Path $env:ProgramData 'Tailscale'
+          $conf=Join-Path $state 'tailscaled-env.txt'
+          RunMsi '/i' $old 'install-012' @(0)
+          [IO.File]::WriteAllText($conf,'TS_UPSTREAM_SOCKS5=127.0.0.1:1')
+          $marker=Join-Path $state 'upgrade-marker';[IO.File]::WriteAllText($marker,'preserve')
+          $vendor='tailscale-setup-1.104.7-amd64.msi'
+          Set-Content "new/$vendor" 'incorrect test fixture'
+          RunMsi '/i' $new 'reject-wrong-vendor' @(1603)
+          if (!(Select-String "$logs/reject-wrong-vendor.log" -Pattern 'InstallOfficialTray.*(returned actual error|Return value 3)') -or !(Test-Path "$dir/tailscale-tray.exe") -or (Test-Path "$dir/tailscale-ipn.exe") -or (Get-Service Tailscale).Status -ne 'Running') { throw 'Incorrect rollback after the rejected vendor MSI' }
+          Invoke-WebRequest "https://pkgs.tailscale.com/stable/$vendor" -OutFile "new/$vendor"
+          RunMsi '/i' $new 'upgrade-013' @(0,3010)
+          $gui=Join-Path $dir 'tailscale-ipn.exe'
+          if ((Get-AuthenticodeSignature $gui).Status -ne 'Valid' -or (Test-Path "$dir/tailscale-tray.exe") -or (Get-Service Tailscale).Status -ne 'Running') { throw 'Wrong GUI or service after upgrade' }
+          if ([IO.File]::ReadAllText($conf) -ne 'TS_UPSTREAM_SOCKS5=127.0.0.1:1' -or [IO.File]::ReadAllText($marker) -ne 'preserve') { throw 'Lost configuration or state' }
+          RunMsi '/x' $new 'uninstall-013' @(0,3010)
+          if ((Test-Path $dir) -or !(Test-Path $marker) -or !(Test-Path $conf)) { throw 'Incorrect uninstall' }
+      - uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f
+        if: always()
+        with:
+          name: migration-logs
+          path: ${{ runner.temp }}/migration/
+          if-no-files-found: ignore
