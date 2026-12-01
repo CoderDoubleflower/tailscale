@@ -10,6 +10,11 @@
       <UpgradeVersion Minimum="$(var.PackageVersion)" Maximum="$(var.PackageVersion)"
                       IncludeMinimum="yes" IncludeMaximum="yes" OnlyDetect="yes" Property="COMMUNITY_SAME_VERSION" />
     </Upgrade>
+    <Upgrade Id="{C8F0A9CE-39DE-47FE-93B4-F33AC23790B5}">
+      <UpgradeVersion Minimum="0.0.0" IncludeMinimum="yes" OnlyDetect="yes" Property="OFFICIAL_TAILSCALE_INSTALLED" />
+    </Upgrade>
+    <Launch Condition="NOT OFFICIAL_TAILSCALE_INSTALLED"
+            Message="The official Tailscale package uses the same folder and service. Uninstall it using Windows Installed apps before installing the community package." />
     <Launch Condition="Installed OR NOT COMMUNITY_SAME_VERSION"
             Message="This community version is already installed. Use its original installer to repair it, or install a newer version." />
     <MediaTemplate EmbedCab="yes" />
@@ -30,22 +35,29 @@
                       Name="TailscaleCommunityMSI" Type="raw" Bitness="always64" />
     </Property>
     <!-- AppSearch prefixes raw REG_EXPAND_SZ values with #% (ImagePath may also be REG_SZ). -->
-    <SetProperty Id="CommunityImageQuoted" Value="&quot;[ProgramFiles64Folder]Tailscale SOCKS5 Community\tailscaled.exe&quot;"
+    <SetProperty Id="CommunityImageQuoted" Value="&quot;[CommunityImagePlain]&quot;"
                  Action="SetCommunityImageQuoted" Before="SetCommunityImageExpandableQuoted" Sequence="both" />
-    <SetProperty Id="CommunityImagePlain" Value="[ProgramFiles64Folder]Tailscale SOCKS5 Community\tailscaled.exe"
+    <SetProperty Id="CommunityImagePlain" Value="[CommunityFolder]tailscaled.exe"
                  Action="SetCommunityImagePlain" Before="SetCommunityImageQuoted" Sequence="both" />
     <SetProperty Id="CommunityImageExpandableQuoted" Value="#%[CommunityImageQuoted]"
                  Action="SetCommunityImageExpandableQuoted" Before="SetCommunityImageExpandablePlain" Sequence="both" />
     <SetProperty Id="CommunityImageExpandablePlain" Value="#%[CommunityImagePlain]"
-                 Before="LaunchConditions" Sequence="both" />
-    <Launch Condition="(NOT COMMUNITY_SERVICETYPE AND NOT COMMUNITY_SERVICEIMAGE AND NOT COMMUNITY_SERVICEMARKER) OR ((Installed OR WIX_UPGRADE_DETECTED) AND COMMUNITY_SERVICEMARKER = &quot;9965C82D-FAEC-4BAE-82E8-F08759F202D3&quot; AND (COMMUNITY_SERVICEIMAGE ~= CommunityImageQuoted OR COMMUNITY_SERVICEIMAGE ~= CommunityImagePlain OR COMMUNITY_SERVICEIMAGE ~= CommunityImageExpandableQuoted OR COMMUNITY_SERVICEIMAGE ~= CommunityImageExpandablePlain))"
+                 Before="SetLegacyImagePlain" Sequence="both" />
+    <!-- Community 0.1.0 and 0.1.1 used a different directory. Accept that image only during an owned major upgrade. -->
+    <SetProperty Id="LegacyImagePlain" Value="[ProgramFiles64Folder]Tailscale SOCKS5 Community\tailscaled.exe" Action="SetLegacyImagePlain" Before="SetLegacyImageQuoted" Sequence="both" />
+    <SetProperty Id="LegacyImageQuoted" Value="&quot;[LegacyImagePlain]&quot;" Action="SetLegacyImageQuoted" Before="SetLegacyImageExpandablePlain" Sequence="both" />
+    <SetProperty Id="LegacyImageExpandablePlain" Value="#%[LegacyImagePlain]" Action="SetLegacyImageExpandablePlain" Before="SetLegacyImageExpandableQuoted" Sequence="both" />
+    <SetProperty Id="LegacyImageExpandableQuoted" Value="#%[LegacyImageQuoted]" Action="SetLegacyImageExpandableQuoted" Before="LaunchConditions" Sequence="both" />
+    <Launch Condition="(NOT COMMUNITY_SERVICETYPE AND NOT COMMUNITY_SERVICEIMAGE AND NOT COMMUNITY_SERVICEMARKER) OR ((Installed OR WIX_UPGRADE_DETECTED) AND COMMUNITY_SERVICEMARKER = &quot;9965C82D-FAEC-4BAE-82E8-F08759F202D3&quot; AND (COMMUNITY_SERVICEIMAGE ~= CommunityImageQuoted OR COMMUNITY_SERVICEIMAGE ~= CommunityImagePlain OR COMMUNITY_SERVICEIMAGE ~= CommunityImageExpandableQuoted OR COMMUNITY_SERVICEIMAGE ~= CommunityImageExpandablePlain OR (WIX_UPGRADE_DETECTED AND (COMMUNITY_SERVICEIMAGE ~= LegacyImageQuoted OR COMMUNITY_SERVICEIMAGE ~= LegacyImagePlain OR COMMUNITY_SERVICEIMAGE ~= LegacyImageExpandableQuoted OR COMMUNITY_SERVICEIMAGE ~= LegacyImageExpandablePlain))))"
             Message="An existing Tailscale service is not owned by this package. Uninstall the other Tailscale product before installing Tailscale SOCKS5 (Community)." />
 
     <StandardDirectory Id="ProgramFiles64Folder">
-      <Directory Id="CommunityFolder" Name="Tailscale SOCKS5 Community" />
+      <Directory Id="CommunityFolder" Name="Tailscale" />
     </StandardDirectory>
+    <StandardDirectory Id="ProgramMenuFolder" />
+    <StandardDirectory Id="StartupFolder" />
     <ComponentGroup Id="CommunityComponents" Directory="CommunityFolder">
-        <Component Id="CommunityService" Guid="{18C2CB16-4CEC-45E7-B82F-D58BF238B200}">
+        <Component Id="CommunityService" Guid="*">
           <File Id="TailscaledExe" Source="$(var.PayloadDir)\tailscaled.exe" KeyPath="yes" />
           <ServiceInstall Id="InstallTailscaleService" Name="Tailscale" DisplayName="Tailscale SOCKS5 (Community)"
                           Description="Connects this computer to others on the Tailscale network."
@@ -58,6 +70,12 @@
           <ServiceControl Id="ControlTailscaleService" Name="Tailscale" Start="install" Stop="both" Remove="uninstall" Wait="yes" />
         </Component>
         <Component><File Source="$(var.PayloadDir)\tailscale.exe" /></Component>
+        <Component>
+          <File Id="CommunityTrayExe" Source="$(var.PayloadDir)\tailscale-tray.exe" KeyPath="yes">
+            <Shortcut Id="TrayStartMenu" Directory="ProgramMenuFolder" Name="Tailscale" WorkingDirectory="CommunityFolder" Description="Tailscale SOCKS5 community tray" />
+            <Shortcut Id="TrayAtSignIn" Directory="StartupFolder" Name="Tailscale" WorkingDirectory="CommunityFolder" Description="Tailscale SOCKS5 community tray" />
+          </File>
+        </Component>
         <Component><File Source="$(var.PayloadDir)\wintun.dll" /></Component>
         <Component><File Source="$(var.PayloadDir)\INSTALL.md" /></Component>
         <Component><File Source="$(var.PayloadDir)\BUILD-INFO.txt" /></Component>
@@ -76,8 +94,11 @@
                   Execute="deferred" Impersonate="no" Return="check" />
     <CustomAction Id="SetTailscaleRecovery" BinaryRef="RecoveryHelper" ExeCommand=""
                   Execute="deferred" Impersonate="no" Return="check" />
+    <!-- The client UI sequence launches in the interactive installer's session after a successful install. -->
+    <CustomAction Id="LaunchCommunityTray" FileRef="CommunityTrayExe" ExeCommand="" Return="asyncNoWait" />
     <InstallUISequence>
       <LaunchConditions After="CostFinalize" />
+      <Custom Action="LaunchCommunityTray" After="ExecuteAction" Condition="NOT Installed AND NOT REMOVE AND NOT TS_NOLAUNCH AND UILevel = 5" />
     </InstallUISequence>
     <InstallExecuteSequence>
       <LaunchConditions After="CostFinalize" />

@@ -100,6 +100,7 @@ try {
     foreach ($name in 'tailscaled', 'tailscale') {
         & $go build -buildvcs=true -tags $tags -trimpath -ldflags $ldflags -o (Join-Path $payload "$name.exe") "./cmd/$name"
     }
+    & $go build -buildvcs=true -tags $tags -trimpath -ldflags "$ldflags -H=windowsgui" -o (Join-Path $payload 'tailscale-tray.exe') ./cmd/systray
     & $go test -count=1 ./release/windows-msi/setrecovery
     & $go build -trimpath -o (Join-Path $payload 'setrecovery.exe') ./release/windows-msi/setrecovery
 
@@ -118,7 +119,7 @@ try {
     } finally { $winZip.Dispose() }
 
     # Read modules from the actual tagged dependency graph, including transitive ones.
-    $modules = & $go list -tags $tags -deps -f '{{with .Module}}{{if not .Main}}{{.Path}}|{{.Version}}|{{.Dir}}{{end}}{{end}}' ./cmd/tailscaled ./cmd/tailscale |
+    $modules = & $go list -tags $tags -deps -f '{{with .Module}}{{if not .Main}}{{.Path}}|{{.Version}}|{{.Dir}}{{end}}{{end}}' ./cmd/tailscaled ./cmd/tailscale ./cmd/systray |
         Where-Object { $_ } | Sort-Object -Unique
     $licenseZip = [IO.Compression.ZipFile]::Open((Join-Path $payload 'THIRD-PARTY-LICENSES.zip'), 'Create')
     try {
@@ -177,6 +178,7 @@ WiX version: 4.0.6
         version = $Version; commit = $commit; longVersion = $long; shortVersion = $short
         wintunDllSha = $wintunDllSha; msi = $msi; previousMsi = $previous
         sha256 = @{ 'tailscale.exe' = (Get-FileHash -LiteralPath (Join-Path $payload 'tailscale.exe')).Hash
+                    'tailscale-tray.exe' = (Get-FileHash -LiteralPath (Join-Path $payload 'tailscale-tray.exe')).Hash
                     'tailscaled.exe' = (Get-FileHash -LiteralPath (Join-Path $payload 'tailscaled.exe')).Hash }
     } | ConvertTo-Json -Depth 3 | Set-Content -LiteralPath (Join-Path $WorkRoot 'test-input.json') -Encoding utf8
     Write-Host "Built $msi from $commit (dirty=$dirty)"
