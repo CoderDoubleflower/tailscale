@@ -83,7 +83,8 @@ func prepareEnvFile(path string, attrs *windows.SecurityAttributes, trusted func
 		return err
 	}
 	handle, err := windows.CreateFile(name, windows.GENERIC_WRITE,
-		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE, attrs, windows.CREATE_NEW, windows.FILE_ATTRIBUTE_NORMAL, 0)
+		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE, attrs,
+		windows.CREATE_NEW, windows.FILE_ATTRIBUTE_NORMAL, 0)
 	if err == nil {
 		if err := windows.CloseHandle(handle); err != nil {
 			return err

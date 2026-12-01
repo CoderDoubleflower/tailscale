@@ -54,31 +54,38 @@ that file. This recovery also works with the 0.1.0 MSI.
 Use the following steps when the state directory is a regular, protected
 directory owned by SYSTEM or Administrators and only those two principals
 can write to it or inherit write access to its files. Close the installer
-and editors. In an **elevated PowerShell**, move the old file aside and open a
-new one. Keep the backup until you have verified your connection.
+and editors. In an **elevated PowerShell**, prepare a new file alongside the
+original. Keep this PowerShell window open for the second step.
 
 ```powershell
 $ErrorActionPreference = 'Stop'
 $envFile = Join-Path $env:ProgramData 'Tailscale\tailscaled-env.txt'
-$backup = "$envFile.bak-$([guid]::NewGuid().ToString('N'))"
-[IO.File]::Move($envFile, $backup)
-Write-Host "Original configuration saved at $backup"
-[IO.File]::WriteAllText($envFile, '')
-Start-Process notepad.exe -ArgumentList ('"' + $envFile + '"') -Wait
+$id = [guid]::NewGuid().ToString('N')
+$reviewed = "$envFile.review-$id.txt"
+$backup = "$envFile.bak-$id"
+[IO.File]::Open($reviewed, [IO.FileMode]::CreateNew).Dispose()
+Start-Process notepad.exe -ArgumentList ('"' + $reviewed + '"') -Wait
 ```
 
 Enter the proxy and other settings you independently trust, then save and
 close the editor. An empty file selects the default outbound connection.
 Reset the **new file** to the verified directory's permissions and assign
-its owner to the built-in Administrators group. Check both commands before
-retrying installation.
+its owner to the built-in Administrators group. Then move the original to its
+backup name and put the reviewed file in place before retrying installation.
 
 ```powershell
-icacls.exe $envFile /reset
+icacls.exe $reviewed /reset
 if ($LASTEXITCODE) { throw 'Could not reset the environment file permissions.' }
-icacls.exe $envFile /setowner '*S-1-5-32-544'
+icacls.exe $reviewed /setowner '*S-1-5-32-544'
 if ($LASTEXITCODE) { throw 'Could not set the environment file owner.' }
-(Get-Acl -LiteralPath $envFile).Sddl
+[IO.File]::Move($envFile, $backup)
+try {
+    [IO.File]::Move($reviewed, $envFile)
+} catch {
+    if (!(Test-Path -LiteralPath $envFile)) { [IO.File]::Move($backup, $envFile) }
+    throw
+}
+Write-Host "Original configuration saved at $backup"
 ```
 
 ## Configure the daemon's upstream SOCKS5 proxy
