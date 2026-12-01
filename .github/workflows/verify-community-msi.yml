@@ -1,0 +1,105 @@
+name: Verify community MSI 0.1.1
+on:
+  push:
+    branches: ['ci/verify-community-msi-0.1.1']
+    paths: ['.github/workflows/verify-community-msi.yml']
+permissions:
+  contents: read
+concurrency:
+  group: validate-community-msi-0.1.1
+  cancel-in-progress: false
+env:
+  SOURCE_COMMIT: 'd7271e0f042d2010d2172bd044a19152bf1730dd'
+jobs:
+  verify:
+    runs-on: windows-2022
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: ${{ env.SOURCE_COMMIT }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Install WiX 4.0.6
+        shell: pwsh
+        run: dotnet tool install wix --version 4.0.6 --tool-path "$env:RUNNER_TEMP/community-wix" --source https://api.nuget.org/v3/index.json
+      - name: Build the fixed MSI and test the Windows helper
+        shell: pwsh
+        run: |
+          ./release/windows-msi/Build-Msi.ps1 -Version 0.1.1 -ExpectedCommit $env:SOURCE_COMMIT -SmokeUpgrade `
+            -WorkRoot "$env:RUNNER_TEMP/community-msi" -WixPath "$env:RUNNER_TEMP/community-wix/wix.exe"
+      - name: Check install, service startup, LocalAPI, repair, upgrade and uninstall
+        shell: pwsh
+        run: ./release/windows-msi/Test-Msi.ps1 -WorkRoot "$env:RUNNER_TEMP/community-msi"
+      - name: Verify the reported config, documented recovery and upgrade from the published 0.1.0
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $work = Join-Path $env:RUNNER_TEMP community-msi
+          $build = Get-Content (Join-Path $work 'test-input.json') -Raw | ConvertFrom-Json
+          $state = Join-Path $env:ProgramData Tailscale
+          $envFile = Join-Path $state 'tailscaled-env.txt'
+          $backup = "$envFile.bak-validation"
+          $reviewed = "$envFile.review-validation.txt"
+          $settings = 'TS_UPSTREAM_SOCKS5=127.0.0.1:1'
+          $published = Join-Path $work 'published-0.1.0.msi'
+          Invoke-WebRequest -Uri 'https://github.com/CoderDoubleflower/tailscale/releases/download/socks5-v0.1.0/tailscale-socks5-0.1.0-windows-amd64.msi' -OutFile $published
+          if ((Get-FileHash $published).Hash -ne '40f4de2fac70a8f7f2a07bdf9417cf14559294224788bd1d8baad79550b7ff5d') { throw 'Released 0.1.0 hash mismatch' }
+          function Invoke-TestMsi($Operation, $Package, $Label, [int] $Expected) {
+            $log = Join-Path $work "logs/$Label.log"
+            $proc = Start-Process "$env:SystemRoot/System32/msiexec.exe" -ArgumentList "$Operation `"$Package`" /qn /norestart /L*V `"$log`"" -PassThru
+            if (!$proc.WaitForExit(180000)) { throw "$Label timed out" }
+            Write-Host "$Label returned $($proc.ExitCode), expected $Expected"
+            if ($proc.ExitCode -ne $Expected) { throw "$Label failed" }
+            if ($Expected -eq 1603 -and !(Select-String -LiteralPath $log -Pattern 'CustomAction PrepareTailscaleState returned actual error code [1-9]|Error 1722.*PrepareTailscaleState')) { throw 'Wrong failure action' }
+          }
+          function Assert-Product($Version) {
+            $products = @(Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*' | Where-Object DisplayName -eq 'Tailscale SOCKS5 (Community)')
+            if ($products.Count -ne 1 -or $products[0].DisplayVersion -ne $Version -or (Get-Service Tailscale).Status -ne 'Running') { throw "Expected a running $Version installation" }
+            if ([IO.File]::ReadAllText($envFile) -ne $settings) { throw 'Reviewed configuration changed' }
+          }
+          $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+          $acl = Get-Acl -LiteralPath $envFile
+          $acl.SetSecurityDescriptorSddlForm("O:${sid}D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;$sid)")
+          Set-Acl -LiteralPath $envFile -AclObject $acl
+          Invoke-TestMsi '/i' $published 'reported-file-0.1.0' 1603
+          icacls.exe $envFile /setowner '*S-1-5-32-544'
+          if ($LASTEXITCODE) { throw 'Unable to set test file owner' }
+          Invoke-TestMsi '/i' $build.msi 'owner-only-0.1.1' 1603
+          [IO.File]::WriteAllText($reviewed, $settings)
+          icacls.exe $reviewed /reset
+          if ($LASTEXITCODE) { throw 'ACL reset failed' }
+          icacls.exe $reviewed /setowner '*S-1-5-32-544'
+          if ($LASTEXITCODE) { throw 'Owner reset failed' }
+          [IO.File]::Move($envFile, $backup)
+          [IO.File]::Move($reviewed, $envFile)
+          Invoke-TestMsi '/i' $published 'recovered-0.1.0' 0
+          Assert-Product '0.1.0'
+          Invoke-TestMsi '/i' $build.msi 'published-upgrade-0.1.1' 0
+          Assert-Product '0.1.1'
+          Invoke-TestMsi '/x' $build.msi 'published-upgrade-uninstall' 0
+          if ((Get-Service Tailscale -ErrorAction SilentlyContinue) -or !(Test-Path $backup) -or [IO.File]::ReadAllText($envFile) -ne $settings) { throw 'Uninstall or state preservation failed' }
+      - name: Print Windows Installer errors when a check fails
+        if: ${{ failure() }}
+        shell: pwsh
+        run: |
+          $logs = Join-Path $env:RUNNER_TEMP 'community-msi/logs'
+          if (Test-Path $logs) {
+            Get-ChildItem $logs -File -Filter '*.log' | ForEach-Object {
+              Write-Host $_.Name
+              Select-String -LiteralPath $_.FullName -Pattern 'actual error code|Error 1\d\d\d|Return value 3' | Select-Object -Last 10 | ForEach-Object { Write-Host $_.Line }
+            }
+          }
+      - name: Retain installer logs
+        if: ${{ always() }}
+        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f
+        with:
+          name: community-msi-validation-logs
+          path: ${{ runner.temp }}/community-msi/logs/
+          if-no-files-found: ignore
+      - name: Retain the tested installer and checksums
+        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f
+        with:
+          name: tailscale-socks5-0.1.1-windows-amd64
+          path: ${{ runner.temp }}/community-msi/assets/
+          if-no-files-found: error
