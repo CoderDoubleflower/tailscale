@@ -62,6 +62,9 @@ try {
     [IO.File]::WriteAllText($config, "TS_UPSTREAM_SOCKS5=127.0.0.1:$($proxy.LocalEndpoint.Port)")
     $accepted = $proxy.AcceptTcpClientAsync()
     Restart-Service -Name Tailscale
+    # The test proxy never forwards traffic. A signed-out daemon still attempts
+    # the control connection when asked to connect.
+    $request = Start-Process -FilePath $cli -ArgumentList @('up', '--timeout=12s') -PassThru -WindowStyle Hidden
     $client = $accepted.WaitAsync([timespan]::FromSeconds(45)).GetAwaiter().GetResult()
     try {
         $stream = $client.GetStream()
@@ -73,6 +76,7 @@ try {
     } finally { $client.Dispose() }
 } finally {
     $proxy.Stop()
+    if ((Get-Variable request -ErrorAction SilentlyContinue) -and !$request.HasExited) { $request.Kill(); $request.WaitForExit() }
     [IO.File]::WriteAllBytes($config, $original)
 }
 RunMsi '/x' 'uninstall-running-gui' '/qn'

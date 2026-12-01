@@ -22,7 +22,7 @@
     <Property Id="ARPPRODUCTICON" Value="CommunityTray.ico" />
     <UI>
       <Error Id="1722" Message="Setup step [2] failed. If the step is PrepareTailscaleState, check the permissions on %ProgramData%\Tailscale and tailscaled-env.txt. If the step is InstallOfficialTray, place the original tailscale-setup-1.104.7-amd64.msi beside this installer or check your Internet connection. See INSTALL.md." />
-      <ProgressText Action="InstallOfficialTray">Installing the signed Tailscale Windows tray</ProgressText>
+      <ProgressText Action="InstallOfficialTray" Message="Installing the signed Tailscale Windows tray" />
     </UI>
 
     <Property Id="COMMUNITY_SERVICETYPE" Secure="yes">
