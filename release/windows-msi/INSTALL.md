@@ -126,6 +126,6 @@ its own. Use a local proxy or a trusted network path. This setting covers the
 daemon's control, DERP and log upload TCP paths, and selected IPv4 UDP paths
 via SOCKS5 UDP ASSOCIATE. Proxy UDP support, NAT and the remote peer affect
 whether peer traffic can connect directly. The release workflow builds the
-package and verifies its asset checksums. It does not run installation,
-upgrade, repair, uninstall, or connectivity tests. See the source tree's
+package, verifies its asset checksums and checks interactive installation
+and the notification-area menu on a Windows desktop. See the source tree's
 `docs/upstream-socks5.md` for the detailed data path boundaries.

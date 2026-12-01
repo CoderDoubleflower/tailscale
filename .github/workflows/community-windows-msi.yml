@@ -4,9 +4,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: 'Three-field community MSI version, e.g. 0.1.0'
+        description: 'Three-field community MSI version, e.g. 0.1.2'
         required: true
-        default: '0.1.0'
+        default: '0.1.2'
         type: string
   push:
     tags:
@@ -67,6 +67,19 @@ jobs:
           path: ${{ runner.temp }}/community-msi/assets/
           if-no-files-found: error
 
+      - name: Verify the tray on a Windows desktop
+        shell: pwsh
+        run: |
+          $package = (Get-Item "$env:RUNNER_TEMP/community-msi/assets/*.msi").FullName
+          ./release/windows-msi/Test-Tray.ps1 -Package $package -LogDirectory "$env:RUNNER_TEMP/community-msi-desktop"
+      - name: Upload desktop test logs
+        if: ${{ always() }}
+        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
+        with:
+          name: community-msi-desktop-logs
+          path: ${{ runner.temp }}/community-msi-desktop/
+          if-no-files-found: ignore
+
   prerelease:
     if: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/socks5-v') }}
     needs: build-msi
@@ -100,4 +113,4 @@ jobs:
           gh release create "$tag" "$msi" SHA256SUMS INSTALL.md BUILD-INFO.txt \
             --repo "$GITHUB_REPOSITORY" --verify-tag --prerelease --latest=false \
             --title "Tailscale SOCKS5 (Community) $VERSION" \
-            --notes "Independent Windows amd64 MSI with the open-source tailscaled service, tailscale CLI and Wintun. See INSTALL.md for configuration. Built at $GITHUB_SHA with verified asset checksums. Installation and lifecycle tests were not performed for this release."
+            --notes "Independent Windows amd64 MSI with the open-source Windows tray, SOCKS5-enabled tailscaled service, tailscale CLI and Wintun. See INSTALL.md for configuration. Built at $GITHUB_SHA with verified asset checksums. The Windows desktop test verified interactive installation and the notification-area menu."

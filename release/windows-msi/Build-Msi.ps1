@@ -101,7 +101,7 @@ try {
         & $go build -buildvcs=true -tags $tags -trimpath -ldflags $ldflags -o (Join-Path $payload "$name.exe") "./cmd/$name"
     }
     & $go build -buildvcs=true -tags $tags -trimpath -ldflags "$ldflags -H=windowsgui" -o (Join-Path $payload 'tailscale-tray.exe') ./cmd/systray
-    & $go test -count=1 ./release/windows-msi/setrecovery
+    & $go test -count=1 ./client/systray ./release/windows-msi/setrecovery
     & $go build -trimpath -o (Join-Path $payload 'setrecovery.exe') ./release/windows-msi/setrecovery
 
     $winSpec = Get-Content -LiteralPath 'tsconst/wintun/wintun.go' -Raw
@@ -141,6 +141,7 @@ try {
 
     Copy-Item -LiteralPath 'LICENSE' -Destination (Join-Path $payload 'LICENSE.txt')
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'INSTALL.md') -Destination $payload
+    Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'Tray.ico') -Destination $payload
     $wintunDllSha = (Get-FileHash -LiteralPath (Join-Path $payload 'wintun.dll')).Hash.ToLowerInvariant()
     $buildInfo = @"
 Component version: $Version
@@ -162,13 +163,19 @@ WiX version: 4.0.6
     $msiName = "tailscale-socks5-$Version-windows-amd64.msi"
     $msi = Join-Path $assets $msiName
     $product = Join-Path $PSScriptRoot 'Product.wxs'
-    Invoke-Wix build -arch x64 -d "PackageVersion=$Version" -d "PayloadDir=$payload" -intermediatefolder (Join-Path $work 'obj') -out $msi $product
-    Move-Item -LiteralPath ([IO.Path]::ChangeExtension($msi, '.wixpdb')) -Destination $work
-    $previous = $null
-    if ($SmokeUpgrade) {
-        $previous = Join-Path $work 'upgrade-from.msi'
-        Invoke-Wix build -arch x64 -d "PackageVersion=$previousVersion" -d "PayloadDir=$payload" -intermediatefolder (Join-Path $work 'obj-previous') -out $previous $product
-    }
+    # Keep the pinned extension in this build's work directory.
+    Push-Location -LiteralPath $work
+    try {
+        $util = 'WixToolset.Util.wixext/4.0.6'
+        Invoke-Wix extension add $util
+        Invoke-Wix build -ext $util -arch x64 -d "PackageVersion=$Version" -d "PayloadDir=$payload" -intermediatefolder (Join-Path $work 'obj') -out $msi $product
+        Move-Item -LiteralPath ([IO.Path]::ChangeExtension($msi, '.wixpdb')) -Destination $work
+        $previous = $null
+        if ($SmokeUpgrade) {
+            $previous = Join-Path $work 'upgrade-from.msi'
+            Invoke-Wix build -ext $util -arch x64 -d "PackageVersion=$previousVersion" -d "PayloadDir=$payload" -intermediatefolder (Join-Path $work 'obj-previous') -out $previous $product
+        }
+    } finally { Pop-Location }
     $sums = $msiName, 'INSTALL.md', 'BUILD-INFO.txt' | ForEach-Object {
         $hash = (Get-FileHash -LiteralPath (Join-Path $assets $_)).Hash.ToLowerInvariant()
         "$hash  $_"

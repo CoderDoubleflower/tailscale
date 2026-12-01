@@ -244,11 +244,13 @@ func (menu *Menu) rebuild() {
 	}
 
 	if menu.readonly {
-		const readonlyMsg = "No permission to manage Tailscale.\nSee tailscale.com/s/cli-operator"
-		m := systray.AddMenuItem(readonlyMsg, "")
-		onClick(ctx, m, func(_ context.Context) {
-			openWebURL("https://tailscale.com/s/cli-operator")
-		})
+		if runtime.GOOS == "windows" {
+			systray.AddMenuItem("View only for this Windows account", "").Disable()
+		} else {
+			const readonlyMsg = "No permission to manage Tailscale.\nSee tailscale.com/s/cli-operator"
+			m := systray.AddMenuItem(readonlyMsg, "")
+			onClick(ctx, m, func(_ context.Context) { openWebURL("https://tailscale.com/s/cli-operator") })
+		}
 		systray.AddSeparator()
 	}
 
@@ -268,7 +270,9 @@ func (menu *Menu) rebuild() {
 	}
 	switch backendState {
 	case ipn.NeedsLogin.String():
-		menu.connect.SetTitle("Log in…")
+		if runtime.GOOS == "windows" {
+			menu.connect.SetTitle("Log in…")
+		}
 		setTooltip("Sign in to Tailscale")
 		setAppIcon(disconnected)
 	case ipn.Running.String():

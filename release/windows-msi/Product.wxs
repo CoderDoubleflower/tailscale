@@ -18,6 +18,8 @@
     <Launch Condition="Installed OR NOT COMMUNITY_SAME_VERSION"
             Message="This community version is already installed. Use its original installer to repair it, or install a newer version." />
     <MediaTemplate EmbedCab="yes" />
+    <Icon Id="CommunityTray.ico" SourceFile="$(var.PayloadDir)\Tray.ico" />
+    <Property Id="ARPPRODUCTICON" Value="CommunityTray.ico" />
     <UI>
       <Error Id="1722" Message="Setup step [2] failed. If the step is PrepareTailscaleState, check the permissions on %ProgramData%\Tailscale and tailscaled-env.txt. See the recovery instructions in INSTALL.md on the GitHub release page." />
     </UI>
@@ -52,7 +54,9 @@
             Message="An existing Tailscale service is not owned by this package. Uninstall the other Tailscale product before installing Tailscale SOCKS5 (Community)." />
 
     <StandardDirectory Id="ProgramFiles64Folder">
-      <Directory Id="CommunityFolder" Name="Tailscale" />
+      <Directory Id="CommunityFolder" Name="Tailscale">
+        <Directory Id="TrayAssets" Name="Assets" />
+      </Directory>
     </StandardDirectory>
     <StandardDirectory Id="ProgramMenuFolder" />
     <StandardDirectory Id="StartupFolder" />
@@ -72,10 +76,11 @@
         <Component><File Source="$(var.PayloadDir)\tailscale.exe" /></Component>
         <Component>
           <File Id="CommunityTrayExe" Source="$(var.PayloadDir)\tailscale-tray.exe" KeyPath="yes">
-            <Shortcut Id="TrayStartMenu" Directory="ProgramMenuFolder" Name="Tailscale" WorkingDirectory="CommunityFolder" Description="Tailscale SOCKS5 community tray" />
-            <Shortcut Id="TrayAtSignIn" Directory="StartupFolder" Name="Tailscale" WorkingDirectory="CommunityFolder" Description="Tailscale SOCKS5 community tray" />
+            <Shortcut Id="TrayStartMenu" Directory="ProgramMenuFolder" Name="Tailscale" WorkingDirectory="CommunityFolder" Icon="CommunityTray.ico" Description="Tailscale SOCKS5 community tray" />
+            <Shortcut Id="TrayAtSignIn" Directory="StartupFolder" Name="Tailscale" WorkingDirectory="CommunityFolder" Icon="CommunityTray.ico" Description="Tailscale SOCKS5 community tray" />
           </File>
         </Component>
+        <Component Directory="TrayAssets"><File Source="$(var.PayloadDir)\Tray.ico" /></Component>
         <Component><File Source="$(var.PayloadDir)\wintun.dll" /></Component>
         <Component><File Source="$(var.PayloadDir)\INSTALL.md" /></Component>
         <Component><File Source="$(var.PayloadDir)\BUILD-INFO.txt" /></Component>
@@ -95,7 +100,9 @@
     <CustomAction Id="SetTailscaleRecovery" BinaryRef="RecoveryHelper" ExeCommand=""
                   Execute="deferred" Impersonate="no" Return="check" />
     <!-- The client UI sequence launches in the interactive installer's session after a successful install. -->
-    <CustomAction Id="LaunchCommunityTray" FileRef="CommunityTrayExe" ExeCommand="" Return="asyncNoWait" />
+    <SetProperty Id="WixUnelevatedShellExecTarget" Value="[CommunityFolder]tailscale-tray.exe" Before="LaunchCommunityTray" Sequence="ui" />
+    <CustomAction Id="LaunchCommunityTray" BinaryRef="Wix4UtilCA_$(sys.BUILDARCHSHORT)"
+                  DllEntry="WixUnelevatedShellExec" Execute="immediate" Return="ignore" />
     <InstallUISequence>
       <LaunchConditions After="CostFinalize" />
       <Custom Action="LaunchCommunityTray" After="ExecuteAction" Condition="NOT Installed AND NOT REMOVE AND NOT TS_NOLAUNCH AND UILevel = 5" />
