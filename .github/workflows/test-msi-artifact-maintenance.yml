@@ -8,15 +8,16 @@ permissions:
   contents: read
 jobs:
   maintenance:
-    name: ${{ matrix.operation }} the downloadable MSI
+    name: Repair (${{ matrix.mode }}) the downloadable MSI
     strategy:
       fail-fast: false
       matrix:
-        operation: [repair]
+        mode: [a, omus]
     runs-on: windows-2022
     timeout-minutes: 9
     env:
-      OPERATION: ${{ matrix.operation }}
+      OPERATION: repair
+      REPAIR_MODE: ${{ matrix.mode }}
     defaults:
       run:
         shell: pwsh -NoProfile -NonInteractive -File {0}
@@ -75,7 +76,6 @@ jobs:
           [IO.File]::Move($env:CFG,"$env:CFG.backup")
           [IO.File]::Move($reviewed,$env:CFG)
       - name: Install the published 0.1.0 before exercising upgrade and repair
-        if: matrix.operation == 'repair'
         run: |
           . "$env:RUNNER_TEMP/install-package.ps1"
           $old = Join-Path $env:RUNNER_TEMP 'tailscale-published.msi'
@@ -108,59 +108,23 @@ jobs:
           if ([DateTime]::UtcNow -ge $deadline) { throw 'LocalAPI not ready' }
           $version = (& $cli version --json --daemon) | ConvertFrom-Json
           if ($LASTEXITCODE -ne 0 -or $version.gitCommit -ne 'd7271e0f042d2010d2172bd044a19152bf1730dd' -or $version.daemonLong -ne $version.long) { throw 'Wrong running daemon' }
-      - name: Start the native maintenance operation
-        run: |
-          $ErrorActionPreference = 'Stop'
-          @'
-          $ErrorActionPreference = 'Stop'
-          try {
-            $argsMsi = ('/i "{0}" REINSTALL=ALL REINSTALLMODE=a /qn /norestart /L*V! "{1}"' -f $env:PACKAGE,(Join-Path $env:LOG_DIR 'maintenance.log'))
-            $p = Start-Process msiexec.exe -ArgumentList $argsMsi -PassThru
-            $p.Id | Set-Content -LiteralPath (Join-Path $env:LOG_DIR 'msiexec-pid.txt')
-            if (!$p.WaitForExit(120000)) { throw 'Windows Installer exceeded 120 seconds' }
-            $p.ExitCode | Set-Content -LiteralPath (Join-Path $env:LOG_DIR 'result.txt')
-          } catch { $_ | Out-String | Set-Content -LiteralPath (Join-Path $env:LOG_DIR 'exception.txt') }
-          '@ | Set-Content "$env:RUNNER_TEMP/watch-maintenance.ps1"
-          $p = Start-Process (Get-Process -Id $PID).Path -ArgumentList ('-NoProfile -NonInteractive -File "{0}"' -f "$env:RUNNER_TEMP/watch-maintenance.ps1") -PassThru -RedirectStandardOutput "$env:LOG_DIR/observer-stdout.txt" -RedirectStandardError "$env:LOG_DIR/observer-stderr.txt"
-          Write-Host "Started $env:OPERATION observer $($p.Id)"
-      - name: Capture early installer progress
-        run: |
-          Start-Sleep -Seconds 3
-          $log = Join-Path $env:LOG_DIR 'maintenance.log'
-          if (Test-Path -LiteralPath $log) { Get-Content -LiteralPath $log -Tail 24 }
-          $svc = Get-Service Tailscale -ErrorAction SilentlyContinue
-          "Service status after launch: $($svc.Status)" | Set-Content (Join-Path $env:LOG_DIR 'service-status.txt')
-      - uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f
-        with:
-          name: early-${{ matrix.operation }}-observations
-          path: ${{ env.LOG_DIR }}
-          if-no-files-found: error
-      - name: Verify exit code and the resulting files, config and service
+      - name: Restore the missing file with Windows Installer and verify the running service
         timeout-minutes: 3
         run: |
           $ErrorActionPreference = 'Stop'
-          $result = Join-Path $env:LOG_DIR 'result.txt'
-          $exception = Join-Path $env:LOG_DIR 'exception.txt'
           $log = Join-Path $env:LOG_DIR 'maintenance.log'
-          for ($i=0; $i -lt 28 -and !(Test-Path -LiteralPath $result) -and !(Test-Path -LiteralPath $exception); $i++) {
-            if (Test-Path -LiteralPath $log) { Get-Content -LiteralPath $log -Tail 1 }
-            Start-Sleep 5
-          }
-          if (Test-Path -LiteralPath $exception) { throw (Get-Content -Raw -LiteralPath $exception) }
-          $code = [int](Get-Content -LiteralPath $result)
+          $argsMsi = ('/i "{0}" REINSTALL=ALL REINSTALLMODE={1} /qn /norestart /L*V! "{2}"' -f $env:PACKAGE,$env:REPAIR_MODE,$log)
+          $p = Start-Process msiexec.exe -ArgumentList $argsMsi -PassThru
+          if (!$p.WaitForExit(120000)) { throw 'Windows Installer client exceeded 120 seconds' }
+          $code = $p.ExitCode
+          Write-Host "Windows Installer returned $code for $env:REPAIR_MODE"
           if ($code -notin @(0,3010)) { throw "Unexpected repair status $code" }
-          if (!(Select-String -LiteralPath $log -SimpleMatch 'REBOOT=ReallySuppress')) { throw 'Restart suppression was not delivered to Windows Installer' }
-          Write-Host "Verified forced repair with restart suppression; msiexec returned $code"
-          if ([IO.File]::ReadAllText($env:CFG) -ne 'TS_UPSTREAM_SOCKS5=127.0.0.1:1' -or !(Test-Path -LiteralPath "$env:CFG.backup")) { throw 'Configuration was lost' }
-          $svc = Get-Service Tailscale -ErrorAction SilentlyContinue
-          if ($env:OPERATION -eq 'repair') {
-            if ($svc.Status -ne 'Running' -or !(Test-Path -LiteralPath $env:DOC)) { throw 'Repair did not restore the installation' }
-          } else {
-            if ($svc -or (Test-Path -LiteralPath (Split-Path $env:DOC))) { throw 'Uninstall left the service or program directory' }
-          }
+          if (!(Select-String -LiteralPath $log -SimpleMatch 'REBOOT=ReallySuppress')) { throw 'Restart suppression was missing' }
+          if ((Get-Service Tailscale).Status -ne 'Running' -or !(Test-Path -LiteralPath $env:DOC)) { throw 'Repair did not restore the installation' }
+          if ([IO.File]::ReadAllText($env:CFG) -ne 'TS_UPSTREAM_SOCKS5=127.0.0.1:1' -or !(Test-Path -LiteralPath "$env:CFG.backup")) { throw 'Recovered settings or backup were lost' }
       - uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f
         if: ${{ always() }}
         with:
-          name: final-${{ matrix.operation }}-observations
+          name: repair-${{ matrix.mode }}-observations
           path: ${{ env.LOG_DIR }}
           if-no-files-found: ignore
