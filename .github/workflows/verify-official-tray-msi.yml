@@ -7,7 +7,7 @@ permissions:
   contents: read
   actions: read
 env:
-  SOURCE_COMMIT: 'f13b7842cc0b0bec79ad40b8aeda1b5da1be6d23'
+  SOURCE_COMMIT: '78281c07980fbf5a2a67e6df86c5e18cf1dfa8bd'
 jobs:
   build:
     runs-on: windows-2022
@@ -133,6 +133,8 @@ jobs:
           Set-Content "new/$vendor" 'incorrect test fixture'
           RunMsi '/i' $new 'reject-wrong-vendor' @(1603)
           if (!(Select-String "$logs/reject-wrong-vendor.log" -Pattern 'InstallOfficialTray.*(returned actual error|Return value 3)') -or !(Test-Path "$dir/tailscale-tray.exe") -or (Test-Path "$dir/tailscale-ipn.exe") -or (Get-Service Tailscale).Status -ne 'Running') { throw 'Incorrect rollback after the rejected vendor MSI' }
+          $recovered=Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Services\Tailscale'
+          if ($recovered.TailscaleCommunityMSI -ne '9965C82D-FAEC-4BAE-82E8-F08759F202D3' -or !$recovered.FailureActions) { throw 'The previous service lost its marker or recovery policy.' }
           Invoke-WebRequest "https://pkgs.tailscale.com/stable/$vendor" -OutFile "new/$vendor"
           RunMsi '/i' $new 'upgrade-013' @(0,3010)
           $gui=Join-Path $dir 'tailscale-ipn.exe'
