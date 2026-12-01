@@ -1,0 +1,34 @@
+name: Check the Windows package layout
+on:
+  push:
+    branches: ['ci/verify-community-msi-0.1.1']
+    paths: ['.github/workflows/inspect-windows-layout.yml']
+permissions: {}
+jobs:
+  layout:
+    runs-on: windows-2022
+    timeout-minutes: 6
+    steps:
+      - name: Read the public signed x64 MSI metadata
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $url = 'https://pkgs.tailscale.com/stable/tailscale-setup-1.104.7-amd64.msi'
+          $file = Join-Path $env:RUNNER_TEMP 'vendor.msi'
+          Invoke-WebRequest $url -OutFile $file
+          $digest = ((Invoke-RestMethod "$url.sha256").Trim() -split '\s+')[0]
+          $sign = Get-AuthenticodeSignature $file
+          if ((Get-FileHash $file).Hash -ne $digest -or $sign.Status -ne 'Valid' -or $sign.SignerCertificate.Subject -notmatch 'Tailscale') { throw 'Unexpected hash or signer' }
+          Write-Host "Official-MSI SHA256 $digest; signer $($sign.SignerCertificate.Subject)"
+          $installer = New-Object -ComObject WindowsInstaller.Installer
+          $db = $installer.OpenDatabase($file, 0)
+          function Read-Rows($sql, $width) {
+            $v = $db.OpenView($sql)
+            $v.Execute()
+            while ($rec = $v.Fetch()) { Write-Host ((1..$width | ForEach-Object { $rec.StringData($_) }) -join ' | ') }
+            $v.Close()
+          }
+          Read-Rows 'SELECT `Property`, `Value` FROM `Property` WHERE `Property` = ''UpgradeCode'' OR `Property` = ''ProductVersion'' OR `Property` = ''ProductName''' 2
+          Read-Rows 'SELECT `Directory`, `Directory_Parent`, `DefaultDir` FROM `Directory`' 3
+          Read-Rows 'SELECT `File`, `FileName` FROM `File`' 2
+          Read-Rows 'SELECT `Directory_`, `Name`, `Target` FROM `Shortcut`' 3
