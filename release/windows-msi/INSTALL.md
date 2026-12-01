@@ -33,7 +33,9 @@ another distribution if you want to keep the installations' identities separate.
 The installer checks the state directory and `tailscaled-env.txt` before
 starting the service. It creates a missing directory with a protected ACL
 for SYSTEM and Administrators. It preserves existing secure state. If this
-check fails, save the MSI log with `/L*V install.log`. Inspect the directory
+check fails, look for `PrepareTailscaleState` in the Windows Application log
+(source `MsiInstaller`, event 11722), or save an MSI log with
+`/L*V install.log`. Inspect the directory
 and environment file in **Properties → Security → Advanced**. The directory
 must disable inheritance. Assign ownership to SYSTEM or the built-in
 Administrators group, and restrict write access to those principals. If the
@@ -42,9 +44,47 @@ have an administrator restore a regular directory or file from a trusted
 backup. Review any previously writable configuration and restore trusted
 settings before retrying. Keep a secure backup of existing state and credentials.
 
+### Recover a rejected environment file
+
+An editor can leave `tailscaled-env.txt` owned by your personal account, or
+leave that account with write access even after you change its owner. Either
+condition prevents the installer from starting a LocalSystem service with
+that file. This recovery also works with the 0.1.0 MSI.
+
+Use the following steps when the state directory is a regular, protected
+directory owned by SYSTEM or Administrators and only those two principals
+can write to it or inherit write access to its files. Close the installer
+and editors. In an **elevated PowerShell**, move the old file aside and open a
+new one. Keep the backup until you have verified your connection.
+
+```powershell
+$ErrorActionPreference = 'Stop'
+$envFile = Join-Path $env:ProgramData 'Tailscale\tailscaled-env.txt'
+$backup = "$envFile.bak-$([guid]::NewGuid().ToString('N'))"
+[IO.File]::Move($envFile, $backup)
+Write-Host "Original configuration saved at $backup"
+[IO.File]::WriteAllText($envFile, '')
+Start-Process notepad.exe -ArgumentList ('"' + $envFile + '"') -Wait
+```
+
+Enter the proxy and other settings you independently trust, then save and
+close the editor. An empty file selects the default outbound connection.
+Reset the **new file** to the verified directory's permissions and assign
+its owner to the built-in Administrators group. Check both commands before
+retrying installation.
+
+```powershell
+icacls.exe $envFile /reset
+if ($LASTEXITCODE) { throw 'Could not reset the environment file permissions.' }
+icacls.exe $envFile /setowner '*S-1-5-32-544'
+if ($LASTEXITCODE) { throw 'Could not set the environment file owner.' }
+(Get-Acl -LiteralPath $envFile).Sddl
+```
+
 ## Configure the daemon's upstream SOCKS5 proxy
 
-Open `%ProgramData%\Tailscale\tailscaled-env.txt` as an administrator. Add or
+New installations create an empty `%ProgramData%\Tailscale\tailscaled-env.txt`
+owned by SYSTEM. Open it as an administrator. Add or
 update the setting below without overwriting unrelated settings. Replace the
 loopback example with the numeric IP and port of your own proxy. Omit or
 clear the setting to use the daemon's default outbound behavior.
@@ -59,13 +99,9 @@ Use an absolute path and leave the value unquoted, even if it contains spaces.
 Before putting real credentials in the UTF-8 JSON file, restrict its Windows
 ACL to SYSTEM and authorized administrators. Keep the environment file and
 its containing directory writable only by trusted administrators and SYSTEM.
-After creating `tailscaled-env.txt` from an elevated PowerShell, assign it to
-the built-in Administrators group if its owner is your individual account.
-
-```powershell
-$envFile = Join-Path $env:ProgramData 'Tailscale\tailscaled-env.txt'
-icacls.exe $envFile /setowner '*S-1-5-32-544'
-```
+If an editor replaces the file on save, check its owner and write permissions
+again before restarting the service. See **Recover a rejected environment
+file** for older installations or a file created under an individual account.
 
 ```json
 {"username":"example-user","password":"example-password"}

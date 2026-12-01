@@ -219,7 +219,13 @@ if ((Assert-Installed $priorProducts[0].DisplayVersion) -ne $oldProduct) { throw
 $marker = Join-Path $state 'msi-smoke-state.txt'
 $sentinel = [guid]::NewGuid().ToString('N')
 Set-Content -LiteralPath $marker -Value $sentinel
-if (Test-Path -LiteralPath $envFile) { throw 'Unexpected pre-existing daemon environment file.' }
+if (!(Test-Path -LiteralPath $envFile -PathType Leaf) -or (Get-Item -LiteralPath $envFile).Length -ne 0) {
+    throw 'Expected the installer to seed an empty daemon environment file.'
+}
+$envAcl = Get-Acl -LiteralPath $envFile
+if (!$envAcl.AreAccessRulesProtected -or $envAcl.GetOwner([Security.Principal.SecurityIdentifier]).Value -ne 'S-1-5-18') {
+    throw 'Fresh daemon environment file does not have the protected SYSTEM-owned ACL.'
+}
 Set-Content -LiteralPath $envFile -Value 'TS_UPSTREAM_SOCKS5=redact-msi-marker.invalid:1080'
 $acl = Get-Acl -LiteralPath $envFile
 $acl.SetOwner($adminSid)

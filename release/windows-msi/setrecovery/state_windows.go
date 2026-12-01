@@ -65,10 +65,34 @@ func prepareStateDir(dir, sddl string, trusted func(*windows.SID) bool) error {
 	if err := checkStateObject(dir, stateDirectory, trusted); err != nil {
 		return fmt.Errorf("unsafe Tailscale state directory: %w", err)
 	}
-	if err := checkStateObject(filepath.Join(dir, "tailscaled-env.txt"), stateEnvFile, trusted); err != nil && !errors.Is(err, windows.ERROR_FILE_NOT_FOUND) {
+	if err := prepareEnvFile(filepath.Join(dir, "tailscaled-env.txt"), &attrs, trusted); err != nil {
 		return fmt.Errorf("unsafe tailscaled-env.txt: %w", err)
 	}
 	return nil
+}
+
+// Seed the empty file as LocalSystem so an administrator can edit it without
+// having to create it under an individual account. Never truncate or change
+// the permissions of existing input to the LocalSystem service.
+func prepareEnvFile(path string, attrs *windows.SecurityAttributes, trusted func(*windows.SID) bool) error {
+	if err := checkStateObject(path, stateEnvFile, trusted); !errors.Is(err, windows.ERROR_FILE_NOT_FOUND) {
+		return err
+	}
+	name, err := windows.UTF16PtrFromString(path)
+	if err != nil {
+		return err
+	}
+	handle, err := windows.CreateFile(name, windows.GENERIC_WRITE,
+		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE, attrs, windows.CREATE_NEW, windows.FILE_ATTRIBUTE_NORMAL, 0)
+	if err == nil {
+		if err := windows.CloseHandle(handle); err != nil {
+			return err
+		}
+	} else if !errors.Is(err, windows.ERROR_FILE_EXISTS) {
+		return fmt.Errorf("create protected environment file: %w", err)
+	}
+	// Also check the winner if another process created the file first.
+	return checkStateObject(path, stateEnvFile, trusted)
 }
 
 type stateObject int
