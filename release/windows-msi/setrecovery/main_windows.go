@@ -14,11 +14,19 @@ import (
 
 func main() {
 	var err error
-	if len(os.Args) == 2 && os.Args[1] == "prepare-state" {
-		err = prepareState()
-	} else {
+	switch {
+	case len(os.Args) == 1:
 		err = prepareService()
+	case len(os.Args) == 2 && os.Args[1] == "prepare-state":
+		err = prepareState()
+	case len(os.Args) == 5 && os.Args[1] == "install-tray":
+		err = officialTrayAction(os.Args[1], os.Args[2], os.Args[3], os.Args[4] != "")
+	case len(os.Args) == 3 && (os.Args[1] == "rollback-tray" || os.Args[1] == "commit-tray"):
+		err = officialTrayAction(os.Args[1], os.Args[2], "", false)
+	default:
+		err = fmt.Errorf("unexpected MSI action")
 	}
+
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)

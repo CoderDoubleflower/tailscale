@@ -4,9 +4,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: 'Three-field community MSI version, e.g. 0.1.2'
+        description: 'Three-field community MSI version, e.g. 0.1.3'
         required: true
-        default: '0.1.2'
+        default: '0.1.3'
         type: string
   push:
     tags:
@@ -113,4 +113,4 @@ jobs:
           gh release create "$tag" "$msi" SHA256SUMS INSTALL.md BUILD-INFO.txt \
             --repo "$GITHUB_REPOSITORY" --verify-tag --prerelease --latest=false \
             --title "Tailscale SOCKS5 (Community) $VERSION" \
-            --notes "Independent Windows amd64 MSI with the open-source Windows tray, SOCKS5-enabled tailscaled service, tailscale CLI and Wintun. See INSTALL.md for configuration. Built at $GITHUB_SHA with verified asset checksums. The Windows desktop test verified interactive installation and the notification-area menu."
+            --notes "Independent Windows amd64 MSI with the SOCKS5-enabled tailscaled service, tailscale CLI and Wintun. Setup obtains the signed Tailscale Windows tray directly from the official MSI. See INSTALL.md for configuration. Built at $GITHUB_SHA with verified asset checksums. The Windows desktop test verified interactive installation and the official GUI and its connection to the community service."
