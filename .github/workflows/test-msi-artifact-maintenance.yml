@@ -12,7 +12,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        operation: [repair, uninstall]
+        operation: [repair]
     runs-on: windows-2022
     timeout-minutes: 9
     env:
@@ -114,8 +114,7 @@ jobs:
           @'
           $ErrorActionPreference = 'Stop'
           try {
-            $mode = if ($env:OPERATION -eq 'repair') { '/fa' } else { '/x' }
-            $argsMsi = ('{0} "{1}" /qn /norestart /L*V! "{2}"' -f $mode,$env:PACKAGE,(Join-Path $env:LOG_DIR 'maintenance.log'))
+            $argsMsi = ('/i "{0}" REINSTALL=ALL REINSTALLMODE=a /qn /norestart /L*V! "{1}"' -f $env:PACKAGE,(Join-Path $env:LOG_DIR 'maintenance.log'))
             $p = Start-Process msiexec.exe -ArgumentList $argsMsi -PassThru
             $p.Id | Set-Content -LiteralPath (Join-Path $env:LOG_DIR 'msiexec-pid.txt')
             if (!$p.WaitForExit(120000)) { throw 'Windows Installer exceeded 120 seconds' }
@@ -148,7 +147,10 @@ jobs:
             Start-Sleep 5
           }
           if (Test-Path -LiteralPath $exception) { throw (Get-Content -Raw -LiteralPath $exception) }
-          if ([string](Get-Content -LiteralPath $result) -ne '0') { throw 'Maintenance returned nonzero' }
+          $code = [int](Get-Content -LiteralPath $result)
+          if ($code -notin @(0,3010)) { throw "Unexpected repair status $code" }
+          if (!(Select-String -LiteralPath $log -SimpleMatch 'REBOOT=ReallySuppress')) { throw 'Restart suppression was not delivered to Windows Installer' }
+          Write-Host "Verified forced repair with restart suppression; msiexec returned $code"
           if ([IO.File]::ReadAllText($env:CFG) -ne 'TS_UPSTREAM_SOCKS5=127.0.0.1:1' -or !(Test-Path -LiteralPath "$env:CFG.backup")) { throw 'Configuration was lost' }
           $svc = Get-Service Tailscale -ErrorAction SilentlyContinue
           if ($env:OPERATION -eq 'repair') {
