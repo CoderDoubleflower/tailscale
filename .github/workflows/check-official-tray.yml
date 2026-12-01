@@ -96,53 +96,134 @@ jobs:
 
           Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes
           Add-Type @'
+          using System;
+          using System.Collections.Generic;
           using System.Runtime.InteropServices;
-          public static class DesktopMouse {
-            [DllImport("user32")] public static extern bool SetCursorPos(int x,int y);
-            [DllImport("user32")] public static extern void mouse_event(uint flags,uint dx,uint dy,uint data, System.UIntPtr extra);
+          using System.Text;
+          public static class TrayDesktop {
+              public struct Rect { public int left,top,right,bottom; public override string ToString() {return left+","+top+" to "+right+","+bottom;} }
+              [StructLayout(LayoutKind.Sequential)] public struct Icon { public uint size; public IntPtr hwnd; public uint id; public Guid guid; }
+              public class Area { public IntPtr window; public uint id; public Rect rect; }
+              public delegate bool EnumProc(IntPtr w,IntPtr ctx);
+              [DllImport("user32")] public static extern bool EnumWindows(EnumProc action,IntPtr ctx);
+              [DllImport("user32")] public static extern uint GetWindowThreadProcessId(IntPtr hwnd,out uint pid);
+              [DllImport("user32",CharSet=CharSet.Unicode)] public static extern IntPtr FindWindow(string cls,IntPtr name);
+              [DllImport("user32",CharSet=CharSet.Unicode)] public static extern IntPtr FindWindowEx(IntPtr parent,IntPtr after,string cls,IntPtr name);
+              [DllImport("user32",CharSet=CharSet.Unicode)] static extern int GetClassName(IntPtr hwnd,StringBuilder name,int capacity);
+              [DllImport("user32")] public static extern bool GetWindowRect(IntPtr w,out Rect r);
+              [DllImport("user32")] public static extern bool IsWindowVisible(IntPtr w);
+              [DllImport("shell32")] static extern int Shell_NotifyIconGetRect(ref Icon icon,out Rect rect);
+              [DllImport("user32")] static extern bool SetCursorPos(int x,int y);
+              [DllImport("user32")] static extern void mouse_event(uint flags,uint dx,uint dy,uint data,UIntPtr extra);
+              [DllImport("user32")] public static extern IntPtr SendMessage(IntPtr hwnd,uint msg,IntPtr w,IntPtr l);
+              [DllImport("user32")] public static extern int GetMenuItemCount(IntPtr menu);
+              [DllImport("user32",CharSet=CharSet.Unicode)] public static extern int GetMenuString(IntPtr menu,uint pos,StringBuilder s,int size,uint flags);
+              [DllImport("user32")] public static extern bool GetMenuItemRect(IntPtr w,IntPtr menu,uint pos,out Rect r);
+              public static uint Owner(IntPtr w) {uint id; GetWindowThreadProcessId(w,out id);return id;}
+              public static string Class(IntPtr w){var s=new StringBuilder(256);GetClassName(w,s,s.Capacity);return s.ToString();}
+              public static List<IntPtr> Windows(int process){
+                var list=new List<IntPtr>();EnumWindows((w,c)=>{if(Owner(w)==process)list.Add(w);return true;},IntPtr.Zero);
+                IntPtr h=IntPtr.Zero;while((h=FindWindowEx(new IntPtr(-3),h,null,IntPtr.Zero))!=IntPtr.Zero){if(Owner(h)==process)list.Add(h);}return list;
+              }
+              public static Area IconRect(int process){
+                foreach(var w in Windows(process))for(uint id=0;id<64;id++){
+                  var ident=new Icon{size=(uint)Marshal.SizeOf(typeof(Icon)),hwnd=w,id=id};
+                  Rect r;if(Shell_NotifyIconGetRect(ref ident,out r)>=0 && r.right>r.left && r.bottom>r.top)
+                    return new Area{window=w,id=id,rect=r};
+                }return null;
+              }
+              public static void Click(int x,int y,bool right){SetCursorPos(x,y);System.Threading.Thread.Sleep(120);mouse_event(right?8u:2u,0,0,0,UIntPtr.Zero);mouse_event(right?16u:4u,0,0,0,UIntPtr.Zero);}
+              public static void ClickRect(Rect r,bool right){Click((r.left+r.right)/2,(r.top+r.bottom)/2,right);}
           }
           '@
           $root=[System.Windows.Automation.AutomationElement]::RootElement
           $scope=[System.Windows.Automation.TreeScope]::Descendants
-          $buttons=[System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::ControlTypeProperty,[System.Windows.Automation.ControlType]::Button)
-          function VisibleButtons { return @($root.FindAll($scope,$buttons) | Where-Object { !$_.Current.IsOffscreen -and $_.Current.BoundingRectangle.Width -gt 0 }) }
+          $all=[System.Windows.Automation.Condition]::TrueCondition
           $guiIds=@(Get-Process tailscale-ipn -ErrorAction SilentlyContinue | ForEach-Object Id)
-          $explorerIds=@(Get-Process explorer | Where-Object SessionId -eq $session | ForEach-Object Id)
-          function FindIcon { return @(VisibleButtons | Where-Object { $_.Current.ProcessId -in $explorerIds -and $_.Current.Name -match 'Tailscale' }) | Select-Object -First 1 }
-          function ClickAt($e,$right) {
-            $b=$e.Current.BoundingRectangle
-            [void][DesktopMouse]::SetCursorPos([int]($b.X+$b.Width/2),[int]($b.Y+$b.Height/2))
-            if ($right) { $down=8;$up=16 } else { $down=2;$up=4 }
-            [DesktopMouse]::mouse_event($down,0,0,0,[UIntPtr]::Zero)
-            [DesktopMouse]::mouse_event($up,0,0,0,[UIntPtr]::Zero)
+          $taskbar=[TrayDesktop]::FindWindow('Shell_TrayWnd',0)
+          $overflow=[TrayDesktop]::FindWindow('NotifyIconOverflowWindow',0)
+          function UiItems($w) {
+            if ($w -eq [IntPtr]::Zero) { return }
+            try { $e=[System.Windows.Automation.AutomationElement]::FromHandle($w); $e.FindAll($scope,$all) } catch {}
           }
-          $icon=FindIcon
-          if (!$icon) {
-            $chev=@(VisibleButtons | Where-Object { $_.Current.ProcessId -in $explorerIds -and $_.Current.Name -match 'Show hidden icons|Notification Chevron' }) | Select-Object -First 1
-            if ($chev) { ClickAt $chev $false; Start-Sleep -Milliseconds 400; $icon=FindIcon }
-          }
-          $login=$null
-          if ($icon) {
-            Write-Host "Explorer tray label: $($icon.Current.Name)"
-            ClickAt $icon $true
-            Start-Sleep -Milliseconds 600
-            $menus=[System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::ControlTypeProperty,[System.Windows.Automation.ControlType]::MenuItem)
-            $items=@($root.FindAll($scope,$menus) | Where-Object { $_.Current.ProcessId -in $guiIds -and !$_.Current.IsOffscreen })
-            $labels=@($items | ForEach-Object { $_.Current.Name } | Where-Object { $_ -notmatch 'https?://' })
-            Write-Host "Signed GUI menu: $($labels -join ' | ')"
-            $login=@($items | Where-Object { $_.Current.Name -match '^Log\s?in(?:[.\u2026]+)?$' }) | Select-Object -First 1
-          } else { Write-Host 'Explorer accessibility did not expose the tray icon.' }
-          if (!$login) {
-            $login=@(VisibleButtons | Where-Object { $_.Current.ProcessId -in $guiIds -and $_.Current.Name -match '^Log\s?in(?:[.\u2026]+)?$' }) | Select-Object -First 1
-          }
-          if ($login) {
-            $initialAuth=(& $cli status --json --peers=false | Out-String | ConvertFrom-Json).AuthURL
-            if (!$initialAuth) {
-              ClickAt $login $false
-              $end=[datetime]::UtcNow.AddSeconds(15)
-              do { Start-Sleep -Milliseconds 500; $auth=(& $cli status --json --peers=false | Out-String | ConvertFrom-Json).AuthURL } while (!$auth -and [datetime]::UtcNow -lt $end)
-              Write-Host "Backend generated an authentication URL after the GUI login click: $([bool]$auth)"
+          function Visible($e) { $b=$e.Current.BoundingRectangle; return !$e.Current.IsOffscreen -and $b.Width -gt 0 -and $b.Height -gt 0 }
+          function ClickElement($e,$right) { $b=$e.Current.BoundingRectangle; [TrayDesktop]::Click([int]($b.X+$b.Width/2),[int]($b.Y+$b.Height/2),$right) }
+          function LocateIcon {
+            foreach ($w in $taskbar,([TrayDesktop]::FindWindow('NotifyIconOverflowWindow',0))) {
+              foreach ($e in UiItems $w) {
+                if ($e.Current.Name -match 'Tailscale' -and (Visible $e) -and $e.Current.BoundingRectangle.Width -lt 130) {return $e}
+              }
             }
+          }
+          function Popup {
+            foreach ($id in $guiIds) { foreach($w in [TrayDesktop]::Windows($id)) {
+              if ([TrayDesktop]::Class($w) -eq '#32768' -and [TrayDesktop]::IsWindowVisible($w)) {return $w}
+            }}
+            return [IntPtr]::Zero
+          }
+          $end=[datetime]::UtcNow.AddSeconds(8)
+          do {
+            $area=[TrayDesktop]::IconRect($guiIds[0]); $acc=LocateIcon
+            if ($area -or $acc) { break }; Start-Sleep -Milliseconds 250
+          } while ([datetime]::UtcNow -lt $end)
+          foreach($id in $guiIds){$classes=@([TrayDesktop]::Windows($id) | ForEach-Object { [TrayDesktop]::Class($_) });Write-Host "Stock GUI window classes: $($classes -join ' | ')"}
+          if($area){Write-Host "Explorer icon rectangle $($area.rect), class $([TrayDesktop]::Class($area.window)), icon $($area.id)"}
+          if($acc){Write-Host "Explorer icon UI label: $($acc.Current.Name)"}
+          $chevron=@(UiItems $taskbar | Where-Object { $_.Current.Name -match 'hidden icons|Notification Chevron|show more' -and (Visible $_) }) | Select-Object -First 1
+          if(!$chevron){
+            $notify=[TrayDesktop]::FindWindowEx($taskbar,0,'TrayNotifyWnd',0)
+            if($notify -ne [IntPtr]::Zero){$btn=[TrayDesktop]::FindWindowEx($notify,0,'Button',0)}else{$btn=[IntPtr]::Zero}
+          }
+          for($attempt=0;$attempt -lt 2;$attempt++){
+            if($attempt -eq 1){
+              if($chevron){ClickElement $chevron $false} elseif($btn -and [TrayDesktop]::IsWindowVisible($btn)){$b=New-Object TrayDesktop+Rect;[void][TrayDesktop]::GetWindowRect($btn,[ref]$b);[TrayDesktop]::ClickRect($b,$false)}
+              Start-Sleep -Milliseconds 450
+              $acc=LocateIcon;$area=[TrayDesktop]::IconRect($guiIds[0])
+            }
+            if($acc){ClickElement $acc $true} elseif($area){[TrayDesktop]::ClickRect($area.rect,$true)} else {continue}
+            Start-Sleep -Milliseconds 550
+            $popup=Popup
+            if($popup -ne [IntPtr]::Zero){break}
+          }
+          $loginClicked=$false
+          $initialAuth=(& $cli status --json --peers=false | Out-String | ConvertFrom-Json).AuthURL
+          $popup=Popup
+          if($popup -ne [IntPtr]::Zero) {
+            $menu=[TrayDesktop]::SendMessage($popup,0x1e1,0,0)
+            $labels=@();$loginIndex=-1
+            for($i=0;$i -lt [TrayDesktop]::GetMenuItemCount($menu);$i++){
+              $buf=[Text.StringBuilder]::new(256)
+              if([TrayDesktop]::GetMenuString($menu,$i,$buf,$buf.Capacity,0x400)){
+                $label=$buf.ToString().Replace('&','')
+                if($label -notmatch 'https?://'){$labels+=$label}
+                if($label -match '^Log\s?in(?:[.\u2026]+)?$'){$loginIndex=$i}
+              }
+            }
+            Write-Host "Signed GUI menu: $($labels -join ' | ')"
+            if($loginIndex -ge 0 -and !$initialAuth){
+              $r=New-Object TrayDesktop+Rect
+              if([TrayDesktop]::GetMenuItemRect(0,$menu,$loginIndex,[ref]$r)){[TrayDesktop]::ClickRect($r,$false);$loginClicked=$true}
+            }
+          } else {
+            $probe=@(UiItems $taskbar | Where-Object { $_.Current.Name -match 'icon|notify|Tailscale' } | ForEach-Object { $_.Current.ControlType.ProgrammaticName+': '+$_.Current.Name })
+            Write-Host "Taskbar controls: $($probe -join ' | ')"
+            $overflow=[TrayDesktop]::FindWindow('NotifyIconOverflowWindow',0)
+            $names=@(UiItems $overflow | Where-Object { $_.Current.Name } | ForEach-Object { $_.Current.Name })
+            Write-Host "Overflow controls: $($names -join ' | ')"
+          }
+          if(!$loginClicked -and !$initialAuth){
+            foreach($id in $guiIds){foreach($w in [TrayDesktop]::Windows($id)){
+              if(![TrayDesktop]::IsWindowVisible($w)){continue}
+              $controls=@(UiItems $w | Where-Object { $_.Current.Name -match 'Tailscale|\blog in\b|\bsign in\b|connect' -and $_.Current.Name -notmatch 'https?://' })
+              Write-Host "Visible GUI controls: $(($controls | ForEach-Object { $_.Current.Name }) -join ' | ')"
+              $login=@($controls | Where-Object { $_.Current.Name -match '^Log\s?in(?:[.\u2026]+)?$' -and (Visible $_) }) | Select-Object -First 1
+              if($login){ClickElement $login $false;$loginClicked=$true;break}
+            }}
+          }
+          if($loginClicked){
+            $end=[datetime]::UtcNow.AddSeconds(17)
+            do {Start-Sleep -Milliseconds 400;$auth=(& $cli status --json --peers=false | Out-String | ConvertFrom-Json).AuthURL} while(!$auth -and [datetime]::UtcNow -lt $end)
+            Write-Host "Backend generated an authentication URL after the GUI login click: $([bool]$auth)"
           }
           if (!$guiIds.Count -or $after -le $initial) { throw 'The signed GUI did not establish a new backend watch' }
           Get-Process tailscale-ipn -ErrorAction SilentlyContinue | Stop-Process -Force
