@@ -4,7 +4,7 @@
   <Package Name="Tailscale SOCKS5 (Community)" Manufacturer="CoderDoubleflower"
            Version="$(var.PackageVersion)" UpgradeCode="{9965C82D-FAEC-4BAE-82E8-F08759F202D3}"
            Scope="perMachine" InstallerVersion="500">
-    <MajorUpgrade Schedule="afterInstallInitialize"
+    <MajorUpgrade Schedule="afterInstallExecute"
                   DowngradeErrorMessage="A newer Tailscale SOCKS5 (Community) package is already installed." />
     <Upgrade Id="{9965C82D-FAEC-4BAE-82E8-F08759F202D3}">
       <UpgradeVersion Minimum="$(var.PackageVersion)" Maximum="$(var.PackageVersion)"
@@ -119,7 +119,10 @@
     </InstallUISequence>
     <InstallExecuteSequence>
       <LaunchConditions After="CostFinalize" />
-      <Custom Action="RestoreCommunityService" Before="RemoveExistingProducts" Condition='WIX_UPGRADE_DETECTED AND COMMUNITY_SERVICEMARKER = "9965C82D-FAEC-4BAE-82E8-F08759F202D3"' />
+      <Custom Action="RestoreCommunityService" After="InstallInitialize" Condition='WIX_UPGRADE_DETECTED AND COMMUNITY_SERVICEMARKER = "9965C82D-FAEC-4BAE-82E8-F08759F202D3"' />
+      <!-- Run the rollback registration in its own script before removing the old
+           product. On failure MSI restores the old service before this script rolls back. -->
+      <InstallExecute After="RestoreCommunityService" Condition="WIX_UPGRADE_DETECTED" />
       <Custom Action="PrepareTailscaleState" Before="RollbackOfficialTray" Condition="$CommunityService = 3" />
       <Custom Action="RollbackOfficialTray" Before="InstallOfficialTray" Condition="$OfficialTrayRegistration = 3" />
       <Custom Action="InstallOfficialTray" Before="CommitOfficialTray" Condition="$OfficialTrayRegistration = 3" />
