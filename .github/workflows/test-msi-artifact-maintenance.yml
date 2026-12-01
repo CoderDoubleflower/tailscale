@@ -48,6 +48,32 @@ jobs:
             if ((Get-Service Tailscale).Status -ne 'Running') { throw "$name service failed" }
           }
           '@ | Set-Content "$env:RUNNER_TEMP/install-package.ps1"
+      - name: Reject a personally owned file and recover the trusted proxy setting
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $state = Split-Path $env:CFG
+          New-Item -ItemType Directory $state | Out-Null
+          $acl = Get-Acl $state
+          $acl.SetSecurityDescriptorSddlForm('O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)')
+          Set-Acl -LiteralPath $state -AclObject $acl
+          $setting = 'TS_UPSTREAM_SOCKS5=127.0.0.1:1'
+          [IO.File]::WriteAllText($env:CFG,$setting)
+          $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+          $acl = Get-Acl $env:CFG
+          $acl.SetSecurityDescriptorSddlForm("O:${sid}D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;$sid)")
+          Set-Acl -LiteralPath $env:CFG -AclObject $acl
+          $log = Join-Path $env:LOG_DIR 'unsafe-owner.log'
+          $argsMsi = ('/i "{0}" /qn /norestart /L*V! "{1}"' -f $env:PACKAGE,$log)
+          $p = Start-Process msiexec.exe -ArgumentList $argsMsi -PassThru
+          if (!$p.WaitForExit(90000) -or $p.ExitCode -ne 1603 -or !(Select-String -LiteralPath $log -Pattern 'CustomAction PrepareTailscaleState returned actual error code [1-9]')) { throw 'Unexpected result for an unsafe owner' }
+          $reviewed = "$env:CFG.reviewed"
+          [IO.File]::WriteAllText($reviewed,$setting)
+          icacls.exe $reviewed /reset
+          if ($LASTEXITCODE) { throw 'Failed to reset the reviewed ACL' }
+          icacls.exe $reviewed /setowner '*S-1-5-32-544'
+          if ($LASTEXITCODE) { throw 'Failed to set the reviewed owner' }
+          [IO.File]::Move($env:CFG,"$env:CFG.backup")
+          [IO.File]::Move($reviewed,$env:CFG)
       - name: Install the published 0.1.0 before exercising upgrade and repair
         if: matrix.operation == 'repair'
         run: |
@@ -56,19 +82,32 @@ jobs:
           Invoke-WebRequest 'https://github.com/CoderDoubleflower/tailscale/releases/download/socks5-v0.1.0/tailscale-socks5-0.1.0-windows-amd64.msi' -OutFile $old
           if ((Get-FileHash $old).Hash -ne '40f4de2fac70a8f7f2a07bdf9417cf14559294224788bd1d8baad79550b7ff5d') { throw 'Published checksum mismatch' }
           InstallPackage $old 'published-install'
-      - name: Install the candidate and write a marker into its protected config
+      - name: Install the candidate and check the recovered settings and backup
         run: |
           . "$env:RUNNER_TEMP/install-package.ps1"
           InstallPackage $env:PACKAGE 'candidate-install'
           $packages = @(Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*' | Where-Object DisplayName -eq 'Tailscale SOCKS5 (Community)')
           if ($packages.Count -ne 1 -or $packages[0].DisplayVersion -ne '0.1.1') { throw 'Product registration mismatch' }
           if (!(Test-Path -LiteralPath $env:CFG)) { throw 'Missing seeded config' }
-          [IO.File]::WriteAllText($env:CFG, '# community MSI maintenance')
+          if ([IO.File]::ReadAllText($env:CFG) -ne 'TS_UPSTREAM_SOCKS5=127.0.0.1:1' -or !(Test-Path -LiteralPath "$env:CFG.backup")) { throw 'Recovered configuration was lost' }
           if ($env:OPERATION -eq 'repair') {
             $file = Get-Item -Force -LiteralPath $env:DOC
             "Packaged document attributes: $($file.Attributes)" | Tee-Object -FilePath (Join-Path $env:LOG_DIR 'repair-fixture.txt')
             Remove-Item -LiteralPath $env:DOC -Force -Confirm:$false
           }
+      - name: Exercise status and daemon version using the recovered proxy settings
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $cli = Join-Path (Split-Path $env:DOC) 'tailscale.exe'
+          $deadline = [DateTime]::UtcNow.AddSeconds(45)
+          do {
+            $json = & $cli status --json --peers=false
+            if ($LASTEXITCODE -eq 0 -and (($json -join [Environment]::NewLine) | ConvertFrom-Json).BackendState -in @('NeedsLogin','Stopped')) { break }
+            Start-Sleep 1
+          } while ([DateTime]::UtcNow -lt $deadline)
+          if ([DateTime]::UtcNow -ge $deadline) { throw 'LocalAPI not ready' }
+          $version = (& $cli version --json --daemon) | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0 -or $version.gitCommit -ne 'd7271e0f042d2010d2172bd044a19152bf1730dd' -or $version.daemonLong -ne $version.long) { throw 'Wrong running daemon' }
       - name: Start the native maintenance operation
         run: |
           $ErrorActionPreference = 'Stop'
@@ -110,7 +149,7 @@ jobs:
           }
           if (Test-Path -LiteralPath $exception) { throw (Get-Content -Raw -LiteralPath $exception) }
           if ([string](Get-Content -LiteralPath $result) -ne '0') { throw 'Maintenance returned nonzero' }
-          if ([IO.File]::ReadAllText($env:CFG) -ne '# community MSI maintenance') { throw 'Configuration was lost' }
+          if ([IO.File]::ReadAllText($env:CFG) -ne 'TS_UPSTREAM_SOCKS5=127.0.0.1:1' -or !(Test-Path -LiteralPath "$env:CFG.backup")) { throw 'Configuration was lost' }
           $svc = Get-Service Tailscale -ErrorAction SilentlyContinue
           if ($env:OPERATION -eq 'repair') {
             if ($svc.Status -ne 'Running' -or !(Test-Path -LiteralPath $env:DOC)) { throw 'Repair did not restore the installation' }
