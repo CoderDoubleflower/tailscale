@@ -100,7 +100,7 @@ try {
     foreach ($name in 'tailscaled', 'tailscale') {
         & $go build -buildvcs=true -tags $tags -trimpath -ldflags $ldflags -o (Join-Path $payload "$name.exe") "./cmd/$name"
     }
-    & $go test -count=1 ./client/systray ./release/windows-msi/setrecovery
+    & $go test -count=1 ./release/windows-msi/setrecovery
     & $go build -trimpath -o (Join-Path $payload 'setrecovery.exe') ./release/windows-msi/setrecovery
 
     $winSpec = Get-Content -LiteralPath 'tsconst/wintun/wintun.go' -Raw

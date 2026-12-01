@@ -101,6 +101,7 @@
     <CustomAction Id="SetTailscaleRecovery" BinaryRef="RecoveryHelper" ExeCommand=""
                   Execute="deferred" Impersonate="no" Return="check" />
     <!-- Download/extract the verified GUI only on the endpoint. All three actions use the same protected transaction directory. -->
+    <CustomAction Id="RestoreCommunityService" BinaryRef="RecoveryHelper" ExeCommand='restore-upgrade "[WIX_UPGRADE_DETECTED]"' Execute="rollback" Impersonate="no" Return="check" />
     <CustomAction Id="RollbackOfficialTray" BinaryRef="RecoveryHelper" ExeCommand='rollback-tray "[ProductCode]"' Execute="rollback" Impersonate="no" Return="check" />
     <CustomAction Id="InstallOfficialTray" BinaryRef="RecoveryHelper" ExeCommand='install-tray "[ProductCode]" "[OriginalDatabase]" "[Installed]"' Execute="deferred" Impersonate="no" Return="check" />
     <CustomAction Id="CommitOfficialTray" BinaryRef="RecoveryHelper" ExeCommand='commit-tray "[ProductCode]"' Execute="commit" Impersonate="no" Return="check" />
@@ -118,6 +119,7 @@
     </InstallUISequence>
     <InstallExecuteSequence>
       <LaunchConditions After="CostFinalize" />
+      <Custom Action="RestoreCommunityService" Before="RemoveExistingProducts" Condition='WIX_UPGRADE_DETECTED AND COMMUNITY_SERVICEMARKER = "9965C82D-FAEC-4BAE-82E8-F08759F202D3"' />
       <Custom Action="PrepareTailscaleState" Before="RollbackOfficialTray" Condition="$CommunityService = 3" />
       <Custom Action="RollbackOfficialTray" Before="InstallOfficialTray" Condition="$OfficialTrayRegistration = 3" />
       <Custom Action="InstallOfficialTray" Before="CommitOfficialTray" Condition="$OfficialTrayRegistration = 3" />
