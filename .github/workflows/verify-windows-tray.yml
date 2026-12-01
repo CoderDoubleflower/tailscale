@@ -1,0 +1,159 @@
+name: Windows tray MSI 0.1.2
+on:
+  push:
+    branches: ['ci/verify-community-msi-0.1.2']
+    paths: ['.github/workflows/verify-windows-tray.yml']
+permissions:
+  contents: read
+  actions: read
+env:
+  SOURCE_COMMIT: '0a79a000a49104c60b9ae436f5d38a602696aef8'
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: ${{ env.SOURCE_COMMIT }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Compile the Windows tray and build the MSI
+        shell: pwsh
+        run: |
+          dotnet tool install wix --version 4.0.6 --tool-path "$env:RUNNER_TEMP/wix" --source https://api.nuget.org/v3/index.json
+          ./release/windows-msi/Build-Msi.ps1 -Version 0.1.2 -ExpectedCommit $env:SOURCE_COMMIT -WorkRoot "$env:RUNNER_TEMP/build" -WixPath "$env:RUNNER_TEMP/wix/wix.exe" -SmokeUpgrade
+          Get-Content "$env:RUNNER_TEMP/build/assets/SHA256SUMS"
+      - uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f
+        with:
+          name: tailscale-socks5-0.1.2-windows-amd64
+          path: ${{ runner.temp }}/build/assets
+          if-no-files-found: error
+      - name: Run the native MSI lifecycle suite
+        shell: pwsh
+        run: ./release/windows-msi/Test-Msi.ps1 -WorkRoot "$env:RUNNER_TEMP/build"
+      - uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f
+        if: ${{ always() }}
+        with:
+          name: lifecycle-logs
+          path: ${{ runner.temp }}/build/logs/
+          if-no-files-found: ignore
+  desktop:
+    needs: build
+    runs-on: windows-2022
+    timeout-minutes: 7
+    steps:
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with:
+          name: tailscale-socks5-0.1.2-windows-amd64
+          path: package
+      - name: Install with the default interactive Windows Installer UI
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $file = (Get-Item package/*.msi).FullName
+          $d = New-Item -ItemType Directory "$env:RUNNER_TEMP/desktop"
+          $session = (Get-Process -Id $PID).SessionId
+          Write-Host "Windows session $session. Explorer sessions: $((Get-Process explorer -ErrorAction SilentlyContinue).SessionId -join ',')"
+          if (Get-Service Tailscale -ErrorAction SilentlyContinue) { throw 'Expected a clean runner' }
+          $argsMsi = ('/i "{0}" /norestart /L*V! "{1}/interactive.log"' -f $file,$d.FullName)
+          $p = Start-Process msiexec.exe -ArgumentList $argsMsi -PassThru
+          if (!$p.WaitForExit(90000) -or $p.ExitCode -ne 0) { throw 'Interactive installation did not finish normally' }
+          $tray = Join-Path $env:ProgramFiles 'Tailscale/tailscale-tray.exe'
+          $svc = Get-CimInstance Win32_Service -Filter "Name='Tailscale'"
+          if ($svc.State -ne 'Running' -or $svc.PathName.Trim('"') -ne (Join-Path $env:ProgramFiles 'Tailscale/tailscaled.exe').Replace('/','\')) { throw "Unexpected service: $($svc.PathName)" }
+          $wsh = New-Object -ComObject WScript.Shell
+          foreach ($dir in 'CommonPrograms','CommonStartup') {
+            $link = Join-Path ([Environment]::GetFolderPath($dir)) 'Tailscale.lnk'
+            if ($wsh.CreateShortcut($link).TargetPath -ne $tray.Replace('/','\')) { throw "Wrong link: $link" }
+          }
+          $processes = @(Get-Process tailscale-tray -ErrorAction SilentlyContinue | Where-Object SessionId -eq $session)
+          Write-Host "Tray processes after default UI install: $($processes.Count)"
+          if ($session -eq 0) { throw 'The hosted job has no interactive Windows session' }
+          if ($processes.Count -ne 1) { throw 'Expected the tray to start automatically' }
+          Add-Type -TypeDefinition @'
+          using System;
+          using System.Runtime.InteropServices;
+          public static class TrayCheck {
+            [StructLayout(LayoutKind.Sequential)] public struct TrayId { public uint size; public IntPtr hwnd; public uint id; public Guid guid; }
+            [StructLayout(LayoutKind.Sequential)] public struct Rect { public int left,top,right,bottom; }
+            [DllImport("user32",CharSet=CharSet.Unicode)] public static extern IntPtr FindWindow(string type,string name);
+            [DllImport("user32")] public static extern uint GetWindowThreadProcessId(IntPtr hwnd,out uint pid);
+            [DllImport("shell32")] public static extern int Shell_NotifyIconGetRect(ref TrayId icon,out Rect rect);
+          }
+          '@
+          $end = [DateTime]::UtcNow.AddSeconds(20)
+          do {
+            $hwnd = [TrayCheck]::FindWindow('SystrayClass',$null)
+            [uint32]$trayPid = 0
+            [void][TrayCheck]::GetWindowThreadProcessId($hwnd,[ref]$trayPid)
+            $ni = New-Object TrayCheck+TrayId
+            $ni.size=[Runtime.InteropServices.Marshal]::SizeOf($ni); $ni.hwnd=$hwnd; $ni.id=100
+            $rect = New-Object TrayCheck+Rect
+            $hr=[TrayCheck]::Shell_NotifyIconGetRect([ref]$ni,[ref]$rect)
+            if ($trayPid -eq $processes[0].Id -and $hr -ge 0 -and $rect.right -gt $rect.left) { break }
+            Start-Sleep -Milliseconds 300
+          } while ([DateTime]::UtcNow -lt $end)
+          if ([DateTime]::UtcNow -ge $end) { throw "No registered notification icon; HWND=$hwnd PID=$trayPid HRESULT=$hr" }
+          Write-Host "Notification icon confirmed for PID $trayPid at $($rect.left),$($rect.top),$($rect.right),$($rect.bottom)"
+          $dup = Start-Process $tray -PassThru
+          if (!$dup.WaitForExit(5000) -or $dup.ExitCode -ne 0) { throw 'A second tray instance stayed running' }
+      - uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f
+        if: ${{ always() }}
+        with:
+          name: desktop-logs
+          path: ${{ runner.temp }}/desktop/
+  migration:
+    needs: build
+    runs-on: windows-2022
+    timeout-minutes: 9
+    steps:
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with:
+          name: tailscale-socks5-0.1.2-windows-amd64
+          path: new
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with:
+          run-id: 46568239083
+          github-token: ${{ github.token }}
+          name: tailscale-socks5-0.1.1-windows-amd64
+          path: old
+      - name: Upgrade the actual 0.1.1 and preserve the state
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $logs = New-Item -ItemType Directory "$env:RUNNER_TEMP/migration"
+          function RunMsi($operation,$file,$label,$allowed) {
+            $p=Start-Process msiexec.exe -ArgumentList ('{0} "{1}" /qn /norestart /L*V! "{2}/{3}.log"' -f $operation,$file,$logs.FullName,$label) -PassThru
+            if (!$p.WaitForExit(100000) -or $p.ExitCode -notin $allowed) { throw "$label failed ($($p.ExitCode))" }
+            Write-Host "$label returned $($p.ExitCode)"
+          }
+          $old=(Get-Item old/*.msi).FullName
+          $new=(Get-Item new/*.msi).FullName
+          if ((Get-FileHash $old).Hash -ne '3eb8a0341b518cd6073fce3d72d8bf12292356fa16d4c4957b082699332369ad') { throw 'Wrong 0.1.1' }
+          RunMsi '/i' $old 'install-011' @(0)
+          $oldDir=Join-Path $env:ProgramFiles 'Tailscale SOCKS5 Community'
+          $state=Join-Path $env:ProgramData 'Tailscale'
+          $setting=Join-Path $state 'tailscaled-env.txt'
+          [IO.File]::WriteAllText($setting,'TS_UPSTREAM_SOCKS5=127.0.0.1:1')
+          $sentinel=Join-Path $state 'community-upgrade-marker'
+          [IO.File]::WriteAllText($sentinel,'preserve existing state')
+          RunMsi '/i' $new 'upgrade-012' @(0,3010)
+          $newDir=Join-Path $env:ProgramFiles 'Tailscale'
+          $service=Get-CimInstance Win32_Service -Filter "Name='Tailscale'"
+          if ($service.State -ne 'Running' -or $service.PathName.Trim('"') -ne (Join-Path $newDir 'tailscaled.exe') -or (Test-Path $oldDir) -or !(Test-Path (Join-Path $newDir 'tailscale-tray.exe'))) { throw 'The upgrade did not move to the standard program folder' }
+          if ([IO.File]::ReadAllText($setting) -ne 'TS_UPSTREAM_SOCKS5=127.0.0.1:1' -or !(Test-Path $sentinel)) { throw 'State was lost' }
+          RunMsi '/x' $new 'uninstall-012' @(0,3010)
+          $vendor=Join-Path $env:RUNNER_TEMP 'official.msi'
+          Invoke-WebRequest 'https://pkgs.tailscale.com/stable/tailscale-setup-1.104.7-amd64.msi' -OutFile $vendor
+          if ((Get-FileHash $vendor).Hash -ne '676b5b32fdd1aeaee90d8e8f38e222635b216fbdfbf877bf01cb1d7cda330ec5' -or (Get-AuthenticodeSignature $vendor).Status -ne 'Valid') { throw 'Unexpected vendor installer' }
+          RunMsi '/i' $vendor 'install-official' @(0,3010)
+          $exe=Join-Path $newDir 'tailscaled.exe'
+          $before=(Get-FileHash $exe).Hash
+          RunMsi '/i' $new 'registered-conflict' @(1603)
+          if ((Get-FileHash $exe).Hash -ne $before -or (Get-AuthenticodeSignature $exe).Status -ne 'Valid') { throw 'Official service binary was changed' }
+      - uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f
+        if: ${{ always() }}
+        with:
+          name: migration-logs
+          path: ${{ runner.temp }}/migration/
