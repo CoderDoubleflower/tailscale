@@ -21,6 +21,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -28,7 +29,6 @@ import (
 	ico "github.com/Kodeworks/golang-image-ico"
 	"github.com/atotto/clipboard"
 	dbus "github.com/godbus/dbus/v5"
-	"github.com/toqueteos/webbrowser"
 	"tailscale.com/client/local"
 	"tailscale.com/ipn"
 	"tailscale.com/ipn/ipnstate"
@@ -109,9 +109,10 @@ type Menu struct {
 	accountsCh chan ipn.ProfileID
 	exitNodeCh chan tailcfg.StableNodeID // ID of selected exit node
 
-	eventCancel context.CancelFunc // cancel eventLoop
+	eventCancel    context.CancelFunc // cancel eventLoop
+	loginRequested atomic.Bool        // open the Windows browser only after a tray login request
 
-	notificationIcon *os.File // icon used for desktop notifications
+	notificationIcon string // path passed to the Linux notification daemon
 }
 
 func (menu *Menu) init() {
@@ -125,8 +126,13 @@ func (menu *Menu) init() {
 	menu.exitNodeCh = make(chan tailcfg.StableNodeID)
 
 	// dbus wants a file path for notification icons, so copy to a temp file.
-	menu.notificationIcon, _ = os.CreateTemp("", "tailscale-systray.png")
-	io.Copy(menu.notificationIcon, connected.renderWithBorder(3))
+	if runtime.GOOS == "linux" {
+		if f, err := os.CreateTemp("", "tailscale-systray-*.png"); err == nil {
+			menu.notificationIcon = f.Name()
+			io.Copy(f, connected.renderWithBorder(3))
+			f.Close()
+		}
+	}
 
 	menu.bgCtx, menu.bgCancel = context.WithCancel(context.Background())
 	go menu.watchIPNBus()
@@ -232,13 +238,19 @@ func (menu *Menu) rebuild() {
 	ctx, menu.eventCancel = context.WithCancel(ctx)
 
 	systray.ResetMenu()
+	if runtime.GOOS == "windows" {
+		systray.AddMenuItem("Tailscale SOCKS5 (Community)", "").Disable()
+		systray.AddSeparator()
+	}
 
 	if menu.readonly {
-		const readonlyMsg = "No permission to manage Tailscale.\nSee tailscale.com/s/cli-operator"
-		m := systray.AddMenuItem(readonlyMsg, "")
-		onClick(ctx, m, func(_ context.Context) {
-			webbrowser.Open("https://tailscale.com/s/cli-operator")
-		})
+		if runtime.GOOS == "windows" {
+			systray.AddMenuItem("View only for this Windows account", "").Disable()
+		} else {
+			const readonlyMsg = "No permission to manage Tailscale.\nSee tailscale.com/s/cli-operator"
+			m := systray.AddMenuItem(readonlyMsg, "")
+			onClick(ctx, m, func(_ context.Context) { openWebURL("https://tailscale.com/s/cli-operator") })
+		}
 		systray.AddSeparator()
 	}
 
@@ -257,6 +269,12 @@ func (menu *Menu) rebuild() {
 		backendState = menu.status.BackendState
 	}
 	switch backendState {
+	case ipn.NeedsLogin.String():
+		if runtime.GOOS == "windows" {
+			menu.connect.SetTitle("Log in…")
+		}
+		setTooltip("Sign in to Tailscale")
+		setAppIcon(disconnected)
 	case ipn.Running.String():
 		if menu.status.ExitNodeStatus != nil && !menu.status.ExitNodeStatus.ID.IsZero() {
 			if menu.status.ExitNodeStatus.Online {
@@ -267,7 +285,11 @@ func (menu *Menu) rebuild() {
 				setAppIcon(exitNodeOffline)
 			}
 		} else {
-			setTooltip(fmt.Sprintf("Connected to %s", menu.status.CurrentTailnet.Name))
+			if tailnet := menu.status.CurrentTailnet; tailnet != nil {
+				setTooltip(fmt.Sprintf("Connected to %s", tailnet.Name))
+			} else {
+				setTooltip("Connected")
+			}
 			setAppIcon(connected)
 		}
 		menu.connect.SetTitle("Connected")
@@ -332,7 +354,7 @@ func (menu *Menu) rebuild() {
 	if menu.status != nil && menu.status.BackendState == "Running" {
 		// web client is only available if backend is running
 		onClick(ctx, menu.more, func(_ context.Context) {
-			webbrowser.Open("http://100.100.100.100/")
+			openWebURL("http://100.100.100.100/")
 		})
 	} else {
 		menu.more.Disable()
@@ -445,13 +467,7 @@ func (menu *Menu) eventLoop(ctx context.Context) {
 			menu.updateState()
 			menu.rebuild()
 		case <-menu.connect.ClickedCh:
-			_, err := menu.lc.EditPrefs(ctx, &ipn.MaskedPrefs{
-				Prefs: ipn.Prefs{
-					WantRunning: true,
-				},
-				WantRunningSet: true,
-			})
-			if err != nil {
+			if err := menu.connectBackend(menu.bgCtx); err != nil {
 				log.Printf("error connecting: %v", err)
 			}
 
@@ -499,6 +515,29 @@ func (menu *Menu) eventLoop(ctx context.Context) {
 	}
 }
 
+func (menu *Menu) connectBackend(ctx context.Context) error {
+	if runtime.GOOS == "windows" {
+		st, err := menu.lc.StatusWithoutPeers(ctx)
+		if err != nil {
+			return err
+		}
+		if st.BackendState == ipn.NeedsLogin.String() || !st.HaveNodeKey {
+			// Keep the user's existing preferences. The IPN bus delivers the login URL.
+			if err := menu.lc.Start(ctx, ipn.Options{}); err != nil {
+				return err
+			}
+			menu.loginRequested.Store(true)
+			if err := menu.lc.StartLoginInteractive(ctx); err != nil {
+				menu.loginRequested.Store(false)
+				return err
+			}
+			return nil
+		}
+	}
+	_, err := menu.lc.EditPrefs(ctx, &ipn.MaskedPrefs{Prefs: ipn.Prefs{WantRunning: true}, WantRunningSet: true})
+	return err
+}
+
 // onClick registers a click handler for a menu item.
 func onClick(ctx context.Context, item *systray.MenuItem, fn func(ctx context.Context)) {
 	go func() {
@@ -535,7 +574,11 @@ func (menu *Menu) watchIPNBus() {
 }
 
 func (menu *Menu) watchIPNBusInner() error {
-	watcher, err := menu.lc.WatchIPNBus(menu.bgCtx, 0)
+	var mask ipn.NotifyWatchOpt
+	if runtime.GOOS == "windows" {
+		mask = ipn.NotifyInitialState
+	}
+	watcher, err := menu.lc.WatchIPNBus(menu.bgCtx, mask)
 	if err != nil {
 		return fmt.Errorf("watching ipn bus: %w", err)
 	}
@@ -549,11 +592,11 @@ func (menu *Menu) watchIPNBusInner() error {
 			if err != nil {
 				return fmt.Errorf("ipnbus error: %w", err)
 			}
-			if url := n.BrowseToURL; url != nil {
+			if url := n.BrowseToURL; url != nil && *url != "" && (runtime.GOOS != "windows" || menu.loginRequested.Swap(false)) {
 				// Avoid opening the browser when running as root, just in case.
 				runningAsRoot := os.Getuid() == 0
 				if !runningAsRoot {
-					if err := webbrowser.Open(*url); err != nil {
+					if err := openWebURL(*url); err != nil {
 						log.Printf("failed to open BrowseToURL: %v", err)
 					}
 				}
@@ -567,7 +610,10 @@ func (menu *Menu) watchIPNBusInner() error {
 				rebuild = true
 			}
 			if rebuild {
-				menu.rebuildCh <- struct{}{}
+				select {
+				case menu.rebuildCh <- struct{}{}:
+				default: // A pending rebuild already reads the latest state.
+				}
 			}
 		}
 	}
@@ -591,6 +637,9 @@ func (menu *Menu) copyTailscaleIP(device *ipnstate.PeerStatus) {
 
 // sendNotification sends a desktop notification with the given title and content.
 func (menu *Menu) sendNotification(title, content string) {
+	if runtime.GOOS != "linux" {
+		return
+	}
 	conn, err := dbus.SessionBus()
 	if err != nil {
 		log.Printf("dbus: %v", err)
@@ -599,14 +648,14 @@ func (menu *Menu) sendNotification(title, content string) {
 	timeout := 3 * time.Second
 	obj := conn.Object("org.freedesktop.Notifications", "/org/freedesktop/Notifications")
 	call := obj.Call("org.freedesktop.Notifications.Notify", 0, "Tailscale", uint32(0),
-		menu.notificationIcon.Name(), title, content, []string{}, map[string]dbus.Variant{}, int32(timeout.Milliseconds()))
+		menu.notificationIcon, title, content, []string{}, map[string]dbus.Variant{}, int32(timeout.Milliseconds()))
 	if call.Err != nil {
 		log.Printf("dbus: %v", call.Err)
 	}
 }
 
 func (menu *Menu) rebuildExitNodeMenu(ctx context.Context) {
-	if menu.status == nil {
+	if menu.status == nil || menu.status.Self == nil {
 		return
 	}
 
@@ -857,5 +906,7 @@ func (menu *Menu) onExit() {
 		menu.eventCancel()
 	}
 
-	os.Remove(menu.notificationIcon.Name())
+	if menu.notificationIcon != "" {
+		os.Remove(menu.notificationIcon)
+	}
 }

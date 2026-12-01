@@ -11,7 +11,7 @@ if ($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hoste
 
 $build = Get-Content -LiteralPath (Join-Path $WorkRoot 'test-input.json') -Raw | ConvertFrom-Json
 $logs = (New-Item -Path (Join-Path $WorkRoot 'logs') -ItemType Directory -Force).FullName
-$program = Join-Path $env:ProgramFiles 'Tailscale SOCKS5 Community'
+$program = Join-Path $env:ProgramFiles 'Tailscale'
 $state = Join-Path $env:ProgramData 'Tailscale'
 $serviceKey = 'HKLM:\SYSTEM\CurrentControlSet\Services\Tailscale'
 $cli = Join-Path $program 'tailscale.exe'
@@ -19,7 +19,8 @@ $msiexec = Join-Path $env:SystemRoot 'System32/msiexec.exe'
 $sc = Join-Path $env:SystemRoot 'System32/sc.exe'
 $uninstall = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall'
 $productName = 'Tailscale SOCKS5 (Community)'
-$files = 'tailscale.exe', 'tailscaled.exe', 'wintun.dll', 'INSTALL.md', 'BUILD-INFO.txt', 'LICENSE.txt', 'WINTUN-LICENSE.txt', 'THIRD-PARTY-LICENSES.zip'
+$files = 'tailscale.exe', 'tailscaled.exe', 'tailscale-tray.exe', 'Assets/Tray.ico', 'wintun.dll', 'INSTALL.md', 'BUILD-INFO.txt', 'LICENSE.txt', 'WINTUN-LICENSE.txt', 'THIRD-PARTY-LICENSES.zip'
+$shortcuts = 'CommonPrograms', 'CommonStartup' | ForEach-Object { Join-Path ([Environment]::GetFolderPath($_)) 'Tailscale.lnk' }
 $markerValue = '9965C82D-FAEC-4BAE-82E8-F08759F202D3'
 $adminSid = [Security.Principal.SecurityIdentifier]::new('S-1-5-32-544')
 $envFile = Join-Path $state 'tailscaled-env.txt'
@@ -90,10 +91,14 @@ function Assert-Installed([string] $PackageVersion) {
     foreach ($file in $files) {
         if (!(Test-Path -LiteralPath (Join-Path $program $file) -PathType Leaf)) { throw "Missing installed file $file" }
     }
-    foreach ($name in 'tailscale.exe', 'tailscaled.exe') {
+    foreach ($name in 'tailscale.exe', 'tailscaled.exe', 'tailscale-tray.exe') {
         if ((Get-FileHash -LiteralPath (Join-Path $program $name)).Hash -ne $build.sha256.$name) { throw "Hash mismatch for $name" }
     }
     if ((Get-FileHash -LiteralPath (Join-Path $program 'wintun.dll')).Hash -ne $build.wintunDllSha) { throw 'Installed Wintun hash mismatch' }
+    $shell = New-Object -ComObject WScript.Shell
+    foreach ($link in $shortcuts) {
+        if (!(Test-Path -LiteralPath $link) -or $shell.CreateShortcut($link).TargetPath -ne (Join-Path $program 'tailscale-tray.exe')) { throw "Incorrect tray shortcut $link" }
+    }
     $config = Get-ItemProperty -LiteralPath $serviceKey
     $expectedImage = Join-Path $program 'tailscaled.exe'
     if ($config.TailscaleCommunityMSI -ne $markerValue -or $config.Type -ne 16 -or $config.Start -ne 2 -or $config.ObjectName -ne 'LocalSystem' -or $config.ImagePath.Trim('"') -ne $expectedImage -or
@@ -260,6 +265,7 @@ Invoke-Msi 'repair' $build.msi 'repair' | Out-Null
 Invoke-Msi '/x' $newProduct 'uninstall' | Out-Null
 Wait-ServiceGone
 if ((Test-Path -LiteralPath $program) -or @(Get-CommunityProducts).Count -ne 0) { throw 'Program directory or product registration survived uninstall.' }
+foreach ($link in $shortcuts) { if (Test-Path -LiteralPath $link) { throw "Tray shortcut survived uninstall: $link" } }
 if ((Get-Content -LiteralPath $marker) -ne $sentinel -or (Get-Content -LiteralPath $envFile) -ne 'TS_UPSTREAM_SOCKS5=127.0.0.1:1') {
     throw 'Uninstall did not preserve test state and configuration.'
 }

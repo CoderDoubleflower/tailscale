@@ -1,23 +1,29 @@
 # Tailscale SOCKS5 (Community) for Windows
 
 This independent, unsigned Windows x64 prerelease includes the open-source
-`tailscaled` service, `tailscale` CLI, and Wintun. Use the CLI for login and
-administration. The official Tailscale tray app and automatic client updates
-are absent. `BUILD-INFO.txt` identifies the package version, Tailscale code
+`tailscaled` service, `tailscale` CLI, Wintun, and the community tray built
+from `cmd/systray`. `BUILD-INFO.txt` identifies the package version, Tailscale code
 version, source commit, and toolchain. Verify the MSI SHA-256 against
 `SHA256SUMS` before installing.
 
 ## Install and log in
 
-The MSI installs for all users in `%ProgramFiles%\Tailscale SOCKS5 Community`
+The MSI installs for all users in `%ProgramFiles%\Tailscale`
 and starts the `Tailscale` service under LocalSystem. The service name is
 shared with other Tailscale distributions. If the installer reports a service
 conflict, uninstall the other distribution using its own uninstaller first.
-The MSI leaves system PATH untouched. In an elevated PowerShell, use the
-installed CLI by absolute path:
+After double-clicking the MSI, open **Tailscale** from the notification area
+(including hidden icons) or the Start menu. Select **Log in…** or **Connect**
+to sign in through your browser. The tray starts at the next Windows sign-in,
+including after a silent installation. The menu also shows connection status,
+profiles and available exit nodes. The daemon uses the existing SOCKS5 settings
+in `%ProgramData%\Tailscale`. Upgrade from community 0.1.0 or 0.1.1 to move
+the program files from `Tailscale SOCKS5 Community` to `Tailscale`.
+
+You can also use the installed CLI in an elevated PowerShell:
 
 ```powershell
-$ts = Join-Path $env:ProgramFiles 'Tailscale SOCKS5 Community\tailscale.exe'
+$ts = Join-Path $env:ProgramFiles 'Tailscale\tailscale.exe'
 & $ts version --daemon
 & $ts up
 ```
@@ -120,6 +126,6 @@ its own. Use a local proxy or a trusted network path. This setting covers the
 daemon's control, DERP and log upload TCP paths, and selected IPv4 UDP paths
 via SOCKS5 UDP ASSOCIATE. Proxy UDP support, NAT and the remote peer affect
 whether peer traffic can connect directly. The release workflow builds the
-package and verifies its asset checksums. It does not run installation,
-upgrade, repair, uninstall, or connectivity tests. See the source tree's
+package, verifies its asset checksums and checks interactive installation
+and the notification-area menu on a Windows desktop. See the source tree's
 `docs/upstream-socks5.md` for the detailed data path boundaries.
