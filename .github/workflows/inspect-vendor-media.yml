@@ -1,0 +1,21 @@
+name: Inspect the pinned vendor install media
+on:
+  push:
+    branches: ['ci/verify-official-tray-msi']
+    paths: ['.github/workflows/inspect-vendor-media.yml']
+permissions: {}
+jobs:
+  media:
+    runs-on: windows-2022
+    timeout-minutes: 4
+    steps:
+      - shell: pwsh
+        run: |
+          $msi="$env:RUNNER_TEMP/vendor.msi"
+          Invoke-WebRequest 'https://pkgs.tailscale.com/stable/tailscale-setup-1.104.7-amd64.msi' -OutFile $msi
+          if ((Get-FileHash $msi).Hash -ne '676b5b32fdd1aeaee90d8e8f38e222635b216fbdfbf877bf01cb1d7cda330ec5' -or (Get-AuthenticodeSignature $msi).Status -ne 'Valid') { throw 'Vendor verification failed' }
+          $db=(New-Object -ComObject WindowsInstaller.Installer).OpenDatabase($msi,0)
+          foreach ($q in @('SELECT `DiskId`,`LastSequence`,`Cabinet` FROM `Media`','SELECT `File`,`FileName`,`Sequence`,`FileSize` FROM `File`')) {
+            $view=$db.OpenView($q); $view.Execute()
+            while ($row=$view.Fetch()) { Write-Host ((1..$row.FieldCount() | ForEach-Object { $row.StringData($_) }) -join ' | ') }
+          }
