@@ -1,0 +1,140 @@
+name: Verify the reported MSI recovery
+on:
+  push:
+    branches: ['ci/verify-community-msi-0.1.1']
+    paths: ['.github/workflows/verify-msi-recovery.yml']
+permissions:
+  contents: read
+env:
+  SOURCE_COMMIT: 'd7271e0f042d2010d2172bd044a19152bf1730dd'
+jobs:
+  recovery:
+    runs-on: windows-2022
+    timeout-minutes: 25
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: ${{ env.SOURCE_COMMIT }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Prepare a clean machine and fetch the published 0.1.0 package
+        run: |
+          $dir = New-Item -ItemType Directory -Path "$env:RUNNER_TEMP/community-check"
+          New-Item -ItemType Directory -Path (Join-Path $dir 'logs') | Out-Null
+          @'
+          $ErrorActionPreference = 'Stop'
+          $dir = Join-Path $env:RUNNER_TEMP 'community-check'
+          $logs = Join-Path $dir 'logs'
+          $old = Join-Path $dir 'published.msi'
+          $new = Join-Path $dir 'assets/tailscale-socks5-0.1.1-windows-amd64.msi'
+          $state = Join-Path $env:ProgramData 'Tailscale'
+          $config = Join-Path $state 'tailscaled-env.txt'
+          $backup = "$config.bak-ci"
+          $setting = 'TS_UPSTREAM_SOCKS5=127.0.0.1:1'
+          $cli = Join-Path $env:ProgramFiles 'Tailscale SOCKS5 Community/tailscale.exe'
+          function RunMsi($op,$pkg,$name,[int]$expected) {
+            $log = Join-Path $logs "$name.log"
+            $proc = Start-Process msiexec.exe -ArgumentList "$op `"$pkg`" /qn /norestart /L*V! `"$log`"" -PassThru
+            $deadline = [datetime]::UtcNow.AddMinutes(3)
+            while (!$proc.WaitForExit(10000)) {
+              if (Test-Path -LiteralPath $log) { Get-Content -LiteralPath $log -Tail 1 | Write-Host }
+              if ([datetime]::UtcNow -gt $deadline) { throw "$name exceeded three minutes" }
+            }
+            Write-Host "$name returned $($proc.ExitCode); expected $expected"
+            if ($proc.ExitCode -ne $expected) { throw "$name failed" }
+            if ($expected -eq 1603 -and !(Select-String -LiteralPath $log -Pattern 'CustomAction PrepareTailscaleState returned actual error code [1-9]|1722.*PrepareTailscaleState')) { throw 'Unexpected failing action' }
+          }
+          function VerifyProduct($version) {
+            $p = @(Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*' | Where-Object DisplayName -eq 'Tailscale SOCKS5 (Community)')
+            if ($p.Count -ne 1 -or $p[0].DisplayVersion -ne $version -or (Get-Service Tailscale).Status -ne 'Running') { throw "Expected a running installation of $version" }
+          }
+          function SetSddl($path,$sddl) {
+            $acl = Get-Acl -LiteralPath $path
+            $acl.SetSecurityDescriptorSddlForm($sddl)
+            Set-Acl -LiteralPath $path -AclObject $acl
+          }
+          '@ | Set-Content -LiteralPath (Join-Path $dir 'commands.ps1')
+          . "$env:RUNNER_TEMP/community-check/commands.ps1"
+          if ((Get-Service Tailscale -ErrorAction SilentlyContinue) -or (Test-Path $state)) { throw 'A clean runner is required' }
+          Invoke-WebRequest 'https://github.com/CoderDoubleflower/tailscale/releases/download/socks5-v0.1.0/tailscale-socks5-0.1.0-windows-amd64.msi' -OutFile $old
+          if ((Get-FileHash $old).Hash -ne '40f4de2fac70a8f7f2a07bdf9417cf14559294224788bd1d8baad79550b7ff5d') { throw 'Wrong release file' }
+      - name: Reproduce PrepareTailscaleState error 1722 on 0.1.0
+        run: |
+          . "$env:RUNNER_TEMP/community-check/commands.ps1"
+          New-Item -ItemType Directory -Path $state | Out-Null
+          SetSddl $state 'O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)'
+          [IO.File]::WriteAllText($config,$setting)
+          $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+          SetSddl $config "O:${sid}D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;$sid)"
+          RunMsi '/i' $old 'reported-ownership' 1603
+          icacls.exe $config /setowner '*S-1-5-32-544'
+          if ($LASTEXITCODE) { throw 'Owner change failed' }
+          RunMsi '/i' $old 'remaining-write-access' 1603
+      - name: Restore the configuration and install the published 0.1.0
+        run: |
+          . "$env:RUNNER_TEMP/community-check/commands.ps1"
+          $reviewed = "$config.reviewed.txt"
+          [IO.File]::WriteAllText($reviewed,$setting)
+          icacls.exe $reviewed /reset
+          if ($LASTEXITCODE) { throw 'ACL reset failed' }
+          icacls.exe $reviewed /setowner '*S-1-5-32-544'
+          if ($LASTEXITCODE) { throw 'Owner change failed' }
+          [IO.File]::Move($config,$backup)
+          [IO.File]::Move($reviewed,$config)
+          RunMsi '/i' $old 'recovered-install' 0
+          VerifyProduct '0.1.0'
+      - name: Build 0.1.1 with the native Windows helper tests
+        run: |
+          dotnet tool install wix --version 4.0.6 --tool-path "$env:RUNNER_TEMP/community-wix" --source https://api.nuget.org/v3/index.json
+          ./release/windows-msi/Build-Msi.ps1 -Version 0.1.1 -ExpectedCommit $env:SOURCE_COMMIT -WorkRoot "$env:RUNNER_TEMP/community-check" -WixPath "$env:RUNNER_TEMP/community-wix/wix.exe"
+      - name: Upgrade the published MSI and verify service and LocalAPI
+        run: |
+          . "$env:RUNNER_TEMP/community-check/commands.ps1"
+          RunMsi '/i' $new 'real-upgrade' 0
+          VerifyProduct '0.1.1'
+          if ([IO.File]::ReadAllText($config) -ne $setting -or !(Test-Path $backup)) { throw 'Configuration lost during upgrade' }
+          $deadline = [datetime]::UtcNow.AddSeconds(75)
+          do {
+            $json = & $cli status --json --peers=false
+            if ($LASTEXITCODE -eq 0 -and (($json -join "`n") | ConvertFrom-Json).BackendState -in @('NeedsLogin','Stopped')) { break }
+            Start-Sleep 2
+          } while ([datetime]::UtcNow -lt $deadline)
+          if ([datetime]::UtcNow -ge $deadline) { throw 'LocalAPI did not become ready' }
+          & $cli version --json --daemon
+          if ($LASTEXITCODE) { throw 'Daemon version check failed' }
+      - name: Repair and uninstall while preserving the reviewed config
+        run: |
+          . "$env:RUNNER_TEMP/community-check/commands.ps1"
+          $installedDoc = Join-Path $env:ProgramFiles 'Tailscale SOCKS5 Community/INSTALL.md'
+          Remove-Item -LiteralPath $installedDoc
+          RunMsi '/fa' $new 'repair' 0
+          VerifyProduct '0.1.1'
+          if (!(Test-Path $installedDoc)) { throw 'Repair did not restore packaged file' }
+          RunMsi '/x' $new 'uninstall' 0
+          if ((Get-Service Tailscale -ErrorAction SilentlyContinue) -or [IO.File]::ReadAllText($config) -ne $setting -or !(Test-Path $backup)) { throw 'Uninstall state mismatch' }
+      - name: Install the same 0.1.1 on clean state and verify its new config
+        run: |
+          . "$env:RUNNER_TEMP/community-check/commands.ps1"
+          [IO.Directory]::Move($state, "$state.validation-$([guid]::NewGuid())")
+          RunMsi '/i' $new 'clean-install' 0
+          VerifyProduct '0.1.1'
+          $acl = Get-Acl -LiteralPath $config
+          if ((Get-Item -LiteralPath $config).Length -ne 0 -or !$acl.AreAccessRulesProtected -or $acl.GetOwner([Security.Principal.SecurityIdentifier]).Value -ne 'S-1-5-18') { throw 'Clean install did not create an empty SYSTEM-owned file with a protected DACL' }
+          RunMsi '/x' $new 'clean-uninstall' 0
+          if ((Get-Service Tailscale -ErrorAction SilentlyContinue) -or !(Test-Path $config)) { throw 'Unexpected clean uninstall state' }
+          Get-Content (Join-Path $dir 'assets/SHA256SUMS')
+      - name: Retain detailed installer logs
+        if: ${{ always() }}
+        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f
+        with:
+          name: community-msi-recovery-logs
+          path: ${{ runner.temp }}/community-check/logs/
+          if-no-files-found: ignore
+      - name: Retain the validated MSI
+        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f
+        with:
+          name: tailscale-socks5-0.1.1-windows-amd64
+          path: ${{ runner.temp }}/community-check/assets/
