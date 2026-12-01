@@ -48,9 +48,17 @@ function Invoke-Process($File, [string[]] $Arguments, [int] $TimeoutSeconds, [st
 
 function Invoke-Msi($Operation, $Package, $Name, [int] $Expected = 0) {
     $log = Join-Path $logs "$Name.log"
-    $result = Invoke-Process $msiexec @($Operation, $Package, '/qn', '/norestart', '/L*V', $log) 160
-    Write-Host "MSI $Name exited $($result.Code) (expected $Expected)"
-    if ($result.Code -ne $Expected) { throw "Unexpected exit code for MSI $Name. See $log" }
+    $arguments = @($Operation, $Package)
+    $expectedCodes = @($Expected)
+    if ($Operation -eq 'repair') {
+        # /f ignores command-line properties, including the one set by /norestart.
+        # Force the same repair via /i so a file in use can defer replacement until reboot (3010).
+        $arguments = @('/i', $Package, 'REINSTALL=ALL', 'REINSTALLMODE=a')
+        $expectedCodes = @(0, 3010)
+    }
+    $result = Invoke-Process $msiexec ($arguments + @('/qn', '/norestart', '/L*V', $log)) 160
+    Write-Host "MSI $Name exited $($result.Code) (expected $($expectedCodes -join ' or '))"
+    if ($result.Code -notin $expectedCodes) { throw "Unexpected exit code for MSI $Name. See $log" }
     return $log
 }
 
@@ -213,13 +221,19 @@ try {
         throw 'Upgrade altered or accepted the independently recreated service.'
     }
 } finally { Remove-FixtureService }
-Invoke-Msi '/fa' $build.previousMsi 'repair-missing-service' | Out-Null
+Invoke-Msi 'repair' $build.previousMsi 'repair-missing-service' | Out-Null
 if ((Assert-Installed $priorProducts[0].DisplayVersion) -ne $oldProduct) { throw 'Repair replaced the product registration.' }
 
 $marker = Join-Path $state 'msi-smoke-state.txt'
 $sentinel = [guid]::NewGuid().ToString('N')
 Set-Content -LiteralPath $marker -Value $sentinel
-if (Test-Path -LiteralPath $envFile) { throw 'Unexpected pre-existing daemon environment file.' }
+if (!(Test-Path -LiteralPath $envFile -PathType Leaf) -or (Get-Item -LiteralPath $envFile).Length -ne 0) {
+    throw 'Expected the installer to seed an empty daemon environment file.'
+}
+$envAcl = Get-Acl -LiteralPath $envFile
+if (!$envAcl.AreAccessRulesProtected -or $envAcl.GetOwner([Security.Principal.SecurityIdentifier]).Value -ne 'S-1-5-18') {
+    throw 'Fresh daemon environment file does not have the protected SYSTEM-owned ACL.'
+}
 Set-Content -LiteralPath $envFile -Value 'TS_UPSTREAM_SOCKS5=redact-msi-marker.invalid:1080'
 $acl = Get-Acl -LiteralPath $envFile
 $acl.SetOwner($adminSid)
@@ -241,7 +255,7 @@ if ($oldProduct -eq $newProduct -or (Test-Path -LiteralPath (Join-Path $uninstal
 if ((Get-Content -LiteralPath $marker) -ne $sentinel) { throw 'Upgrade did not preserve the state directory.' }
 
 Remove-Item -LiteralPath (Join-Path $program 'INSTALL.md')
-Invoke-Msi '/fa' $build.msi 'repair' | Out-Null
+Invoke-Msi 'repair' $build.msi 'repair' | Out-Null
 [void](Assert-Installed $build.version)
 Invoke-Msi '/x' $newProduct 'uninstall' | Out-Null
 Wait-ServiceGone
