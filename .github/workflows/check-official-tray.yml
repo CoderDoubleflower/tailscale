@@ -1,0 +1,152 @@
+name: Official Windows tray compatibility
+on:
+  push:
+    branches: ['ci/verify-community-msi-0.1.2']
+    paths: ['.github/workflows/check-official-tray.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  compatibility:
+    runs-on: windows-2022
+    timeout-minutes: 7
+    strategy:
+      fail-fast: false
+      matrix:
+        service: [official, fork]
+    steps:
+      - name: Get the exact community installer from the desktop-tested build
+        if: matrix.service == 'fork'
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with:
+          run-id: 46579171973
+          github-token: ${{ github.token }}
+          name: tailscale-socks5-0.1.2-windows-amd64
+          path: community
+      - name: Run the signed stock GUI and observe its backend subscription
+        shell: pwsh
+        env:
+          BACKEND: ${{ matrix.service }}
+        run: |
+          $ErrorActionPreference='Stop'
+          $url='https://pkgs.tailscale.com/stable/tailscale-setup-1.104.7-amd64.msi'
+          $msi=Join-Path $env:RUNNER_TEMP 'official.msi'
+          Invoke-WebRequest $url -OutFile $msi
+          function AssertSigned($path) {
+            $s=Get-AuthenticodeSignature -LiteralPath $path
+            if ($s.Status -ne 'Valid' -or $s.SignerCertificate.Subject -notmatch 'CN=Tailscale Inc\.') { throw "Unexpected publisher: $path" }
+          }
+          AssertSigned $msi
+          if ((Get-FileHash $msi).Hash -ne '676b5b32fdd1aeaee90d8e8f38e222635b216fbdfbf877bf01cb1d7cda330ec5') { throw 'Unexpected official MSI' }
+          function RunMsi($argsMsi) {
+            $p=Start-Process msiexec.exe -ArgumentList $argsMsi -PassThru
+            if (!$p.WaitForExit(75000) -or $p.ExitCode -notin 0,3010) { throw "msiexec result $($p.ExitCode)" }
+          }
+          $program=Join-Path $env:ProgramFiles 'Tailscale'
+          if ((Get-Service Tailscale -ErrorAction SilentlyContinue) -or (Test-Path $program)) { throw 'A clean runner is required' }
+          $gui=Join-Path $program 'tailscale-ipn.exe'
+          $cli=Join-Path $program 'tailscale.exe'
+          $daemon=Join-Path $program 'tailscaled.exe'
+          if ($env:BACKEND -eq 'fork') {
+            $c=(Get-Item community/*.msi).FullName
+            if ((Get-FileHash $c).Hash -ne 'a098fb8f001af9b5b1a44016de6e4b9263752aebb141a15e2d6016cd812fc511') { throw 'Unexpected fork MSI' }
+            RunMsi ('/i "{0}" /qn /norestart' -f $c)
+            if ((Test-Path $gui) -or (Get-Process tailscale-tray -ErrorAction SilentlyContinue)) { throw 'Unexpected tray before test' }
+            $hash=(Get-FileHash $daemon).Hash
+            $image=Join-Path $env:RUNNER_TEMP 'vendor-image'
+            RunMsi ('/a "{0}" TARGETDIR="{1}" /qn /norestart' -f $msi,$image)
+            $g=@(Get-ChildItem -LiteralPath $image -Recurse -File -Filter tailscale-ipn.exe)
+            if ($g.Count -ne 1) { throw 'Expected exactly one official GUI in the administrative image' }
+            AssertSigned $g[0].FullName
+            Copy-Item -LiteralPath $g[0].FullName -Destination $gui
+            $assets=Join-Path $g[0].DirectoryName 'Assets'
+            if (Test-Path -LiteralPath $assets) {
+              foreach ($f in Get-ChildItem -LiteralPath $assets -File) {
+                $target=Join-Path $program "Assets/$($f.Name)"
+                if (!(Test-Path -LiteralPath $target)) { Copy-Item -LiteralPath $f.FullName -Destination $target }
+              }
+            }
+            if ((Get-FileHash $daemon).Hash -ne $hash) { throw 'Fork daemon changed' }
+          } else {
+            RunMsi ('/i "{0}" TS_NOLAUNCH=1 /qn /norestart' -f $msi)
+          }
+          AssertSigned $gui
+          $session=(Get-Process -Id $PID).SessionId
+          if ($session -eq 0 -or !(Get-Process explorer | Where-Object SessionId -eq $session)) { throw 'An interactive desktop is required' }
+          $svc=Get-CimInstance Win32_Service -Filter "Name='Tailscale'"
+          if ($svc.State -ne 'Running' -or $svc.PathName.Trim('"') -ne $daemon) { throw 'Wrong daemon service' }
+          $version=(& $cli version --json --daemon | Out-String | ConvertFrom-Json)
+          Write-Host "GUI $((Get-Item $gui).VersionInfo.ProductVersion), SHA-256 $((Get-FileHash $gui).Hash); backend $($version.daemonLong) in Windows session $session"
+          if ($env:BACKEND -eq 'fork' -and ($version.gitCommit -ne '4c31b9dd1a8af140e54c70d49c6f1476872fd2dd' -or $version.daemonLong -ne $version.long)) { throw 'Wrong fork build' }
+          function WatchCount {
+            $g=@(& $cli debug daemon-goroutines)
+            if ($LASTEXITCODE -ne 0) { throw 'Backend diagnostic failed' }
+            return @($g | Where-Object { $_.Contains('.serveWatchIPNBus(') }).Count
+          }
+          if (Get-Process tailscale-ipn -ErrorAction SilentlyContinue) { throw 'Unexpected GUI before the test' }
+          $initial=WatchCount
+          $p=Start-Process -FilePath $gui -PassThru
+          $end=[datetime]::UtcNow.AddSeconds(25)
+          do {
+            Start-Sleep -Milliseconds 500
+            $after=WatchCount
+            if ($after -gt $initial) { break }
+          } while ([datetime]::UtcNow -lt $end)
+          Write-Host "GUI running $(!(Get-Process -Id $p.Id -ErrorAction SilentlyContinue) -eq $false); backend watch subscriptions $initial -> $after"
+
+          Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes
+          Add-Type @'
+          using System.Runtime.InteropServices;
+          public static class DesktopMouse {
+            [DllImport("user32")] public static extern bool SetCursorPos(int x,int y);
+            [DllImport("user32")] public static extern void mouse_event(uint flags,uint dx,uint dy,uint data, System.UIntPtr extra);
+          }
+          '@
+          $root=[System.Windows.Automation.AutomationElement]::RootElement
+          $scope=[System.Windows.Automation.TreeScope]::Descendants
+          $buttons=[System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::ControlTypeProperty,[System.Windows.Automation.ControlType]::Button)
+          function VisibleButtons { return @($root.FindAll($scope,$buttons) | Where-Object { !$_.Current.IsOffscreen -and $_.Current.BoundingRectangle.Width -gt 0 }) }
+          $guiIds=@(Get-Process tailscale-ipn -ErrorAction SilentlyContinue | ForEach-Object Id)
+          $explorerIds=@(Get-Process explorer | Where-Object SessionId -eq $session | ForEach-Object Id)
+          function FindIcon { return @(VisibleButtons | Where-Object { $_.Current.ProcessId -in $explorerIds -and $_.Current.Name -match 'Tailscale' }) | Select-Object -First 1 }
+          function ClickAt($e,$right) {
+            $b=$e.Current.BoundingRectangle
+            [void][DesktopMouse]::SetCursorPos([int]($b.X+$b.Width/2),[int]($b.Y+$b.Height/2))
+            if ($right) { $down=8;$up=16 } else { $down=2;$up=4 }
+            [DesktopMouse]::mouse_event($down,0,0,0,[UIntPtr]::Zero)
+            [DesktopMouse]::mouse_event($up,0,0,0,[UIntPtr]::Zero)
+          }
+          $icon=FindIcon
+          if (!$icon) {
+            $chev=@(VisibleButtons | Where-Object { $_.Current.ProcessId -in $explorerIds -and $_.Current.Name -match 'Show hidden icons|Notification Chevron' }) | Select-Object -First 1
+            if ($chev) { ClickAt $chev $false; Start-Sleep -Milliseconds 400; $icon=FindIcon }
+          }
+          $login=$null
+          if ($icon) {
+            Write-Host "Explorer tray label: $($icon.Current.Name)"
+            ClickAt $icon $true
+            Start-Sleep -Milliseconds 600
+            $menus=[System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::ControlTypeProperty,[System.Windows.Automation.ControlType]::MenuItem)
+            $items=@($root.FindAll($scope,$menus) | Where-Object { $_.Current.ProcessId -in $guiIds -and !$_.Current.IsOffscreen })
+            $labels=@($items | ForEach-Object { $_.Current.Name } | Where-Object { $_ -notmatch 'https?://' })
+            Write-Host "Signed GUI menu: $($labels -join ' | ')"
+            $login=@($items | Where-Object { $_.Current.Name -match '^Log\s?in(?:[.\u2026]+)?$' }) | Select-Object -First 1
+          } else { Write-Host 'Explorer accessibility did not expose the tray icon.' }
+          if (!$login) {
+            $login=@(VisibleButtons | Where-Object { $_.Current.ProcessId -in $guiIds -and $_.Current.Name -match '^Log\s?in(?:[.\u2026]+)?$' }) | Select-Object -First 1
+          }
+          if ($login) {
+            $initialAuth=(& $cli status --json --peers=false | Out-String | ConvertFrom-Json).AuthURL
+            if (!$initialAuth) {
+              ClickAt $login $false
+              $end=[datetime]::UtcNow.AddSeconds(15)
+              do { Start-Sleep -Milliseconds 500; $auth=(& $cli status --json --peers=false | Out-String | ConvertFrom-Json).AuthURL } while (!$auth -and [datetime]::UtcNow -lt $end)
+              Write-Host "Backend generated an authentication URL after the GUI login click: $([bool]$auth)"
+            }
+          }
+          if (!$guiIds.Count -or $after -le $initial) { throw 'The signed GUI did not establish a new backend watch' }
+          Get-Process tailscale-ipn -ErrorAction SilentlyContinue | Stop-Process -Force
+          $end=[datetime]::UtcNow.AddSeconds(15)
+          do { Start-Sleep -Milliseconds 400; $closed=WatchCount } while ($closed -gt $initial -and [datetime]::UtcNow -lt $end)
+          Write-Host "Backend watch subscriptions after GUI exit: $closed"
+          if ($closed -gt $initial) { throw 'The subscription did not close with the GUI' }
