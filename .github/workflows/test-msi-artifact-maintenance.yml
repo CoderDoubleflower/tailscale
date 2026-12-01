@@ -1,0 +1,125 @@
+name: Verify maintenance of the downloadable community MSI
+on:
+  push:
+    branches: ['ci/verify-community-msi-0.1.1']
+    paths: ['.github/workflows/test-msi-artifact-maintenance.yml']
+permissions:
+  actions: read
+  contents: read
+jobs:
+  maintenance:
+    name: ${{ matrix.operation }} the downloadable MSI
+    strategy:
+      fail-fast: false
+      matrix:
+        operation: [repair, uninstall]
+    runs-on: windows-2022
+    timeout-minutes: 9
+    env:
+      OPERATION: ${{ matrix.operation }}
+    defaults:
+      run:
+        shell: pwsh -NoProfile -NonInteractive -File {0}
+    steps:
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with:
+          name: tailscale-socks5-0.1.1-windows-amd64
+          run-id: 46568239083
+          github-token: ${{ github.token }}
+          path: candidate
+      - name: Verify the exact download and a clean runner
+        run: |
+          $file = Get-Item 'candidate/*.msi'
+          if ((Get-FileHash -LiteralPath $file.FullName).Hash -ne '3eb8a0341b518cd6073fce3d72d8bf12292356fa16d4c4957b082699332369ad') { throw 'Candidate checksum mismatch' }
+          $cfg = Join-Path $env:ProgramData 'Tailscale/tailscaled-env.txt'
+          if ((Get-Service Tailscale -ErrorAction SilentlyContinue) -or (Test-Path (Split-Path $cfg))) { throw 'Expected clean runner' }
+          $logs = New-Item -ItemType Directory "$env:RUNNER_TEMP/msi-observations"
+          "PACKAGE=$($file.FullName)" >> $env:GITHUB_ENV
+          "CFG=$cfg" >> $env:GITHUB_ENV
+          "LOG_DIR=$($logs.FullName)" >> $env:GITHUB_ENV
+          "DOC=$(Join-Path $env:ProgramFiles 'Tailscale SOCKS5 Community/INSTALL.md')" >> $env:GITHUB_ENV
+          @'
+          $ErrorActionPreference = 'Stop'
+          function InstallPackage($package,$name) {
+            $log = Join-Path $env:LOG_DIR "$name.log"
+            $argsMsi = ('/i "{0}" /qn /norestart /L*V! "{1}"' -f $package,$log)
+            $p = Start-Process msiexec.exe -ArgumentList $argsMsi -PassThru
+            if (!$p.WaitForExit(100000) -or $p.ExitCode -ne 0) { throw "$name installation failed" }
+            if ((Get-Service Tailscale).Status -ne 'Running') { throw "$name service failed" }
+          }
+          '@ | Set-Content "$env:RUNNER_TEMP/install-package.ps1"
+      - name: Install the published 0.1.0 before exercising upgrade and repair
+        if: matrix.operation == 'repair'
+        run: |
+          . "$env:RUNNER_TEMP/install-package.ps1"
+          $old = Join-Path $env:RUNNER_TEMP 'tailscale-published.msi'
+          Invoke-WebRequest 'https://github.com/CoderDoubleflower/tailscale/releases/download/socks5-v0.1.0/tailscale-socks5-0.1.0-windows-amd64.msi' -OutFile $old
+          if ((Get-FileHash $old).Hash -ne '40f4de2fac70a8f7f2a07bdf9417cf14559294224788bd1d8baad79550b7ff5d') { throw 'Published checksum mismatch' }
+          InstallPackage $old 'published-install'
+      - name: Install the candidate and write a marker into its protected config
+        run: |
+          . "$env:RUNNER_TEMP/install-package.ps1"
+          InstallPackage $env:PACKAGE 'candidate-install'
+          $packages = @(Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*' | Where-Object DisplayName -eq 'Tailscale SOCKS5 (Community)')
+          if ($packages.Count -ne 1 -or $packages[0].DisplayVersion -ne '0.1.1') { throw 'Product registration mismatch' }
+          if (!(Test-Path -LiteralPath $env:CFG)) { throw 'Missing seeded config' }
+          [IO.File]::WriteAllText($env:CFG, '# community MSI maintenance')
+          if ($env:OPERATION -eq 'repair') {
+            $file = Get-Item -Force -LiteralPath $env:DOC
+            "Packaged document attributes: $($file.Attributes)" | Tee-Object -FilePath (Join-Path $env:LOG_DIR 'repair-fixture.txt')
+            Remove-Item -LiteralPath $env:DOC -Force -Confirm:$false
+          }
+      - name: Start the native maintenance operation
+        run: |
+          $ErrorActionPreference = 'Stop'
+          @'
+          $ErrorActionPreference = 'Stop'
+          try {
+            $mode = if ($env:OPERATION -eq 'repair') { '/fa' } else { '/x' }
+            $argsMsi = ('{0} "{1}" /qn /norestart /L*V! "{2}"' -f $mode,$env:PACKAGE,(Join-Path $env:LOG_DIR 'maintenance.log'))
+            $p = Start-Process msiexec.exe -ArgumentList $argsMsi -PassThru
+            $p.Id | Set-Content -LiteralPath (Join-Path $env:LOG_DIR 'msiexec-pid.txt')
+            if (!$p.WaitForExit(120000)) { throw 'Windows Installer exceeded 120 seconds' }
+            $p.ExitCode | Set-Content -LiteralPath (Join-Path $env:LOG_DIR 'result.txt')
+          } catch { $_ | Out-String | Set-Content -LiteralPath (Join-Path $env:LOG_DIR 'exception.txt') }
+          '@ | Set-Content "$env:RUNNER_TEMP/watch-maintenance.ps1"
+          $p = Start-Process (Get-Process -Id $PID).Path -ArgumentList ('-NoProfile -NonInteractive -File "{0}"' -f "$env:RUNNER_TEMP/watch-maintenance.ps1") -PassThru -RedirectStandardOutput "$env:LOG_DIR/observer-stdout.txt" -RedirectStandardError "$env:LOG_DIR/observer-stderr.txt"
+          Write-Host "Started $env:OPERATION observer $($p.Id)"
+      - name: Capture early installer progress
+        run: |
+          Start-Sleep -Seconds 3
+          $log = Join-Path $env:LOG_DIR 'maintenance.log'
+          if (Test-Path -LiteralPath $log) { Get-Content -LiteralPath $log -Tail 24 }
+          $svc = Get-Service Tailscale -ErrorAction SilentlyContinue
+          "Service status after launch: $($svc.Status)" | Set-Content (Join-Path $env:LOG_DIR 'service-status.txt')
+      - uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f
+        with:
+          name: early-${{ matrix.operation }}-observations
+          path: ${{ env.LOG_DIR }}
+          if-no-files-found: error
+      - name: Verify exit code and the resulting files, config and service
+        timeout-minutes: 3
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $result = Join-Path $env:LOG_DIR 'result.txt'
+          $exception = Join-Path $env:LOG_DIR 'exception.txt'
+          $log = Join-Path $env:LOG_DIR 'maintenance.log'
+          for ($i=0; $i -lt 28 -and !(Test-Path -LiteralPath $result) -and !(Test-Path -LiteralPath $exception); $i++) {
+            if (Test-Path -LiteralPath $log) { Get-Content -LiteralPath $log -Tail 1 }
+            Start-Sleep 5
+          }
+          if (Test-Path -LiteralPath $exception) { throw (Get-Content -Raw -LiteralPath $exception) }
+          if ([string](Get-Content -LiteralPath $result) -ne '0') { throw 'Maintenance returned nonzero' }
+          if ([IO.File]::ReadAllText($env:CFG) -ne '# community MSI maintenance') { throw 'Configuration was lost' }
+          $svc = Get-Service Tailscale -ErrorAction SilentlyContinue
+          if ($env:OPERATION -eq 'repair') {
+            if ($svc.Status -ne 'Running' -or !(Test-Path -LiteralPath $env:DOC)) { throw 'Repair did not restore the installation' }
+          } else {
+            if ($svc -or (Test-Path -LiteralPath (Split-Path $env:DOC))) { throw 'Uninstall left the service or program directory' }
+          }
+      - uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f
+        if: ${{ always() }}
+        with:
+          name: final-${{ matrix.operation }}-observations
+          path: ${{ env.LOG_DIR }}
+          if-no-files-found: ignore
