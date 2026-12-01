@@ -7,7 +7,7 @@ permissions:
   contents: read
   actions: read
 env:
-  SOURCE_COMMIT: '49890e221ea9fda5fb860d86c911f08038985ace'
+  SOURCE_COMMIT: 'f13b7842cc0b0bec79ad40b8aeda1b5da1be6d23'
 jobs:
   build:
     runs-on: windows-2022
