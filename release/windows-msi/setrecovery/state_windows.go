@@ -102,6 +102,7 @@ const (
 	stateAncestor stateObject = iota
 	stateDirectory
 	stateEnvFile
+	stateProgramDirectory // inherits Program Files permissions and must restrict effective writes
 )
 
 func checkStateObject(path string, kind stateObject, trusted func(*windows.SID) bool) error {
@@ -160,7 +161,7 @@ func checkStateACL(sd *windows.SECURITY_DESCRIPTOR, kind stateObject, trusted fu
 		if err := windows.GetAce(dacl, i, &ace); err != nil {
 			return err
 		}
-		if kind == stateAncestor && ace.Header.AceFlags&windows.INHERIT_ONLY_ACE != 0 {
+		if (kind == stateAncestor || kind == stateProgramDirectory) && ace.Header.AceFlags&windows.INHERIT_ONLY_ACE != 0 {
 			continue
 		}
 		switch ace.Header.AceType {

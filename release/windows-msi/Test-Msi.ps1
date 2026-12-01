@@ -19,7 +19,7 @@ $msiexec = Join-Path $env:SystemRoot 'System32/msiexec.exe'
 $sc = Join-Path $env:SystemRoot 'System32/sc.exe'
 $uninstall = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall'
 $productName = 'Tailscale SOCKS5 (Community)'
-$files = 'tailscale.exe', 'tailscaled.exe', 'tailscale-tray.exe', 'Assets/Tray.ico', 'wintun.dll', 'INSTALL.md', 'BUILD-INFO.txt', 'LICENSE.txt', 'WINTUN-LICENSE.txt', 'THIRD-PARTY-LICENSES.zip'
+$files = 'tailscale.exe', 'tailscaled.exe', 'tailscale-ipn.exe', 'Assets/Tray.ico', 'wintun.dll', 'INSTALL.md', 'BUILD-INFO.txt', 'LICENSE.txt', 'WINTUN-LICENSE.txt', 'THIRD-PARTY-LICENSES.zip'
 $shortcuts = 'CommonPrograms', 'CommonStartup' | ForEach-Object { Join-Path ([Environment]::GetFolderPath($_)) 'Tailscale.lnk' }
 $markerValue = '9965C82D-FAEC-4BAE-82E8-F08759F202D3'
 $adminSid = [Security.Principal.SecurityIdentifier]::new('S-1-5-32-544')
@@ -47,7 +47,7 @@ function Invoke-Process($File, [string[]] $Arguments, [int] $TimeoutSeconds, [st
     } finally { $process.Dispose() }
 }
 
-function Invoke-Msi($Operation, $Package, $Name, [int] $Expected = 0) {
+function Invoke-Msi($Operation, $Package, $Name, [int] $Expected = 0, [string[]] $Properties = @()) {
     $log = Join-Path $logs "$Name.log"
     $arguments = @($Operation, $Package)
     $expectedCodes = @($Expected)
@@ -57,7 +57,7 @@ function Invoke-Msi($Operation, $Package, $Name, [int] $Expected = 0) {
         $arguments = @('/i', $Package, 'REINSTALL=ALL', 'REINSTALLMODE=a')
         $expectedCodes = @(0, 3010)
     }
-    $result = Invoke-Process $msiexec ($arguments + @('/qn', '/norestart', '/L*V', $log)) 160
+    $result = Invoke-Process $msiexec ($arguments + $Properties + @('/qn', '/norestart', '/L*V', $log)) 160
     Write-Host "MSI $Name exited $($result.Code) (expected $($expectedCodes -join ' or '))"
     if ($result.Code -notin $expectedCodes) { throw "Unexpected exit code for MSI $Name. See $log" }
     return $log
@@ -91,13 +91,14 @@ function Assert-Installed([string] $PackageVersion) {
     foreach ($file in $files) {
         if (!(Test-Path -LiteralPath (Join-Path $program $file) -PathType Leaf)) { throw "Missing installed file $file" }
     }
-    foreach ($name in 'tailscale.exe', 'tailscaled.exe', 'tailscale-tray.exe') {
+    foreach ($name in 'tailscale.exe', 'tailscaled.exe', 'tailscale-ipn.exe') {
         if ((Get-FileHash -LiteralPath (Join-Path $program $name)).Hash -ne $build.sha256.$name) { throw "Hash mismatch for $name" }
     }
     if ((Get-FileHash -LiteralPath (Join-Path $program 'wintun.dll')).Hash -ne $build.wintunDllSha) { throw 'Installed Wintun hash mismatch' }
+    if ((Get-AuthenticodeSignature (Join-Path $program 'tailscale-ipn.exe')).Status -ne 'Valid' -or (Test-Path (Join-Path $program 'tailscale-tray.exe'))) { throw 'Unexpected GUI installation' }
     $shell = New-Object -ComObject WScript.Shell
     foreach ($link in $shortcuts) {
-        if (!(Test-Path -LiteralPath $link) -or $shell.CreateShortcut($link).TargetPath -ne (Join-Path $program 'tailscale-tray.exe')) { throw "Incorrect tray shortcut $link" }
+        if (!(Test-Path -LiteralPath $link) -or $shell.CreateShortcut($link).TargetPath -ne (Join-Path $program 'tailscale-ipn.exe')) { throw "Incorrect tray shortcut $link" }
     }
     $config = Get-ItemProperty -LiteralPath $serviceKey
     $expectedImage = Join-Path $program 'tailscaled.exe'
@@ -198,6 +199,12 @@ if ((Get-Content -LiteralPath $envFile) -ne $fixtureValue) { throw 'Rejected con
 Remove-Item -LiteralPath $state -Recurse
 
 if (!$build.previousMsi) { throw 'The runner test requires a synthetic older package built with -SmokeUpgrade.' }
+# The synthetic package alone has a deliberate error after GUI deployment.
+$rollbackLog = Invoke-Msi '/i' $build.previousMsi 'rollback-new-tray' 1603 @('TEST_TRAY_ROLLBACK=1')
+if (!(Select-String -LiteralPath $rollbackLog -Pattern 'Action ended .*InstallOfficialTray\. Return value 1') -or
+    !(Select-String -LiteralPath $rollbackLog -Pattern 'TestTrayRollback.*(returned actual error|Return value 3)') -or
+    (Test-Path $program)) { throw 'The failed installation did not roll back the signed GUI and program directory.' }
+
 Invoke-Msi '/i' $build.previousMsi 'install-previous' | Out-Null
 $priorProducts = @(Get-CommunityProducts)
 if ($priorProducts.Count -ne 1) { throw 'Synthetic older package was not registered.' }
@@ -260,6 +267,7 @@ if ($oldProduct -eq $newProduct -or (Test-Path -LiteralPath (Join-Path $uninstal
 if ((Get-Content -LiteralPath $marker) -ne $sentinel) { throw 'Upgrade did not preserve the state directory.' }
 
 Remove-Item -LiteralPath (Join-Path $program 'INSTALL.md')
+[IO.File]::WriteAllText((Join-Path $program 'tailscale-ipn.exe'), 'damaged test copy')
 Invoke-Msi 'repair' $build.msi 'repair' | Out-Null
 [void](Assert-Installed $build.version)
 Invoke-Msi '/x' $newProduct 'uninstall' | Out-Null

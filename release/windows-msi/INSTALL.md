@@ -1,24 +1,32 @@
 # Tailscale SOCKS5 (Community) for Windows
 
-This independent, unsigned Windows x64 prerelease includes the open-source
-`tailscaled` service, `tailscale` CLI, Wintun, and the community tray built
-from `cmd/systray`. `BUILD-INFO.txt` identifies the package version, Tailscale code
-version, source commit, and toolchain. Verify the MSI SHA-256 against
-`SHA256SUMS` before installing.
+This independent Windows x64 MSI installs the fork's `tailscaled.exe`, CLI and
+Wintun in `%ProgramFiles%\Tailscale`. The Windows interface is the original
+Tailscale-signed `tailscale-ipn.exe` version 1.104.7. The community MSI is
+unsigned. Verify its SHA-256 against `SHA256SUMS`.
 
 ## Install and log in
 
-The MSI installs for all users in `%ProgramFiles%\Tailscale`
-and starts the `Tailscale` service under LocalSystem. The service name is
-shared with other Tailscale distributions. If the installer reports a service
-conflict, uninstall the other distribution using its own uninstaller first.
-After double-clicking the MSI, open **Tailscale** from the notification area
-(including hidden icons) or the Start menu. Select **Log in…** or **Connect**
-to sign in through your browser. The tray starts at the next Windows sign-in,
-including after a silent installation. The menu also shows connection status,
-profiles and available exit nodes. The daemon uses the existing SOCKS5 settings
-in `%ProgramData%\Tailscale`. Upgrade from community 0.1.0 or 0.1.1 to move
-the program files from `Tailscale SOCKS5 Community` to `Tailscale`.
+Double-click the MSI. First installation downloads the pinned x64 MSI from
+`https://pkgs.tailscale.com/stable/tailscale-setup-1.104.7-amd64.msi`.
+For installation from local media, place that exact official MSI in the same
+local folder as this community MSI. Leave its original filename intact.
+Setup checks the SHA-256 and Tailscale publisher signature of the MSI and
+the extracted GUI. It installs only the GUI from the official package.
+The start menu and Windows sign-in shortcuts both launch **Tailscale**.
+
+Open **Tailscale** in the notification area (including hidden icons) or the
+Start menu. Follow the official sign-in flow. Use this community MSI for
+repairs and upgrades. A repair reuses a verified installed GUI. If the GUI
+is missing or damaged, supply the official MSI beside the community package
+or allow the download again. Existing community versions upgrade in place.
+A registered official installation shares the service name and must be removed
+through Windows Installed apps before installing this package.
+
+The SOCKS5 settings belong to the fork's daemon and are read from
+`%ProgramData%\Tailscale\tailscaled-env.txt`. The program directory changed
+from `Tailscale SOCKS5 Community` to `Tailscale` in 0.1.2.
+The open-source tray from 0.1.2 is removed by the upgrade.
 
 You can also use the installed CLI in an elevated PowerShell:
 
@@ -127,5 +135,5 @@ daemon's control, DERP and log upload TCP paths, and selected IPv4 UDP paths
 via SOCKS5 UDP ASSOCIATE. Proxy UDP support, NAT and the remote peer affect
 whether peer traffic can connect directly. The release workflow builds the
 package, verifies its asset checksums and checks interactive installation
-and the notification-area menu on a Windows desktop. See the source tree's
+and the official GUI connection to the fork on a Windows desktop. See the source tree's
 `docs/upstream-socks5.md` for the detailed data path boundaries.

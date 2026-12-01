@@ -1,10 +1,10 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!-- SPDX-License-Identifier: BSD-3-Clause -->
-<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs" xmlns:util="http://wixtoolset.org/schemas/v4/wxs/util">
   <Package Name="Tailscale SOCKS5 (Community)" Manufacturer="CoderDoubleflower"
            Version="$(var.PackageVersion)" UpgradeCode="{9965C82D-FAEC-4BAE-82E8-F08759F202D3}"
            Scope="perMachine" InstallerVersion="500">
-    <MajorUpgrade Schedule="afterInstallInitialize"
+    <MajorUpgrade Schedule="afterInstallExecute"
                   DowngradeErrorMessage="A newer Tailscale SOCKS5 (Community) package is already installed." />
     <Upgrade Id="{9965C82D-FAEC-4BAE-82E8-F08759F202D3}">
       <UpgradeVersion Minimum="$(var.PackageVersion)" Maximum="$(var.PackageVersion)"
@@ -21,7 +21,8 @@
     <Icon Id="CommunityTray.ico" SourceFile="$(var.PayloadDir)\Tray.ico" />
     <Property Id="ARPPRODUCTICON" Value="CommunityTray.ico" />
     <UI>
-      <Error Id="1722" Message="Setup step [2] failed. If the step is PrepareTailscaleState, check the permissions on %ProgramData%\Tailscale and tailscaled-env.txt. See the recovery instructions in INSTALL.md on the GitHub release page." />
+      <Error Id="1722" Message="Setup step [2] failed. If the step is PrepareTailscaleState, check the permissions on %ProgramData%\Tailscale and tailscaled-env.txt. If the step is InstallOfficialTray, place the original tailscale-setup-1.104.7-amd64.msi beside this installer or check your Internet connection. See INSTALL.md." />
+      <ProgressText Action="InstallOfficialTray" Message="Installing the signed Tailscale Windows tray" />
     </UI>
 
     <Property Id="COMMUNITY_SERVICETYPE" Secure="yes">
@@ -74,11 +75,11 @@
           <ServiceControl Id="ControlTailscaleService" Name="Tailscale" Start="install" Stop="both" Remove="uninstall" Wait="yes" />
         </Component>
         <Component><File Source="$(var.PayloadDir)\tailscale.exe" /></Component>
-        <Component>
-          <File Id="CommunityTrayExe" Source="$(var.PayloadDir)\tailscale-tray.exe" KeyPath="yes">
-            <Shortcut Id="TrayStartMenu" Directory="ProgramMenuFolder" Name="Tailscale" WorkingDirectory="CommunityFolder" Icon="CommunityTray.ico" Description="Tailscale SOCKS5 community tray" />
-            <Shortcut Id="TrayAtSignIn" Directory="StartupFolder" Name="Tailscale" WorkingDirectory="CommunityFolder" Icon="CommunityTray.ico" Description="Tailscale SOCKS5 community tray" />
-          </File>
+        <Component Id="OfficialTrayRegistration" Guid="BAA1886D-B82C-43A8-A11F-F3C0DF138914">
+          <RegistryValue Root="HKLM" Key="Software\CoderDoubleflower\Tailscale SOCKS5" Name="OfficialTray" Type="string" Value="1.104.7" KeyPath="yes" />
+          <Shortcut Id="TrayStartMenu" Directory="ProgramMenuFolder" Name="Tailscale" Target="[CommunityFolder]tailscale-ipn.exe" WorkingDirectory="CommunityFolder" Description="Tailscale" />
+          <Shortcut Id="TrayAtSignIn" Directory="StartupFolder" Name="Tailscale" Target="[CommunityFolder]tailscale-ipn.exe" WorkingDirectory="CommunityFolder" Description="Tailscale" />
+          <RemoveFile Id="RemoveOfficialTray" Name="tailscale-ipn.exe" On="uninstall" />
         </Component>
         <Component Directory="TrayAssets"><File Source="$(var.PayloadDir)\Tray.ico" /></Component>
         <Component><File Source="$(var.PayloadDir)\wintun.dll" /></Component>
@@ -99,8 +100,17 @@
                   Execute="deferred" Impersonate="no" Return="check" />
     <CustomAction Id="SetTailscaleRecovery" BinaryRef="RecoveryHelper" ExeCommand=""
                   Execute="deferred" Impersonate="no" Return="check" />
+    <!-- Download/extract the verified GUI only on the endpoint. All three actions use the same protected transaction directory. -->
+    <CustomAction Id="RestoreCommunityService" BinaryRef="RecoveryHelper" ExeCommand='restore-upgrade "[WIX_UPGRADE_DETECTED]"' Execute="rollback" Impersonate="no" Return="check" />
+    <CustomAction Id="RollbackOfficialTray" BinaryRef="RecoveryHelper" ExeCommand='rollback-tray "[ProductCode]"' Execute="rollback" Impersonate="no" Return="check" />
+    <CustomAction Id="InstallOfficialTray" BinaryRef="RecoveryHelper" ExeCommand='install-tray "[ProductCode]" "[OriginalDatabase]" "[Installed]"' Execute="deferred" Impersonate="no" Return="check" />
+    <CustomAction Id="CommitOfficialTray" BinaryRef="RecoveryHelper" ExeCommand='commit-tray "[ProductCode]"' Execute="commit" Impersonate="no" Return="check" />
+    <util:CloseApplication Id="CloseOfficialTray" Target="tailscale-ipn.exe" CloseMessage="yes" ElevatedCloseMessage="yes" RebootPrompt="no" TerminateProcess="0" Timeout="5" Condition='Installed AND REMOVE~="ALL"' />
+    <?ifdef TestTrayRollback?>
+    <CustomAction Id="TestTrayRollback" BinaryRef="RecoveryHelper" ExeCommand="deliberate-test-failure" Execute="deferred" Impersonate="no" Return="check" />
+    <?endif?>
     <!-- The client UI sequence launches in the interactive installer's session after a successful install. -->
-    <SetProperty Id="WixUnelevatedShellExecTarget" Value="[CommunityFolder]tailscale-tray.exe" Before="LaunchCommunityTray" Sequence="ui" />
+    <SetProperty Id="WixUnelevatedShellExecTarget" Value="[CommunityFolder]tailscale-ipn.exe" Before="LaunchCommunityTray" Sequence="ui" />
     <CustomAction Id="LaunchCommunityTray" BinaryRef="Wix4UtilCA_$(sys.BUILDARCHSHORT)"
                   DllEntry="WixUnelevatedShellExec" Execute="immediate" Return="ignore" />
     <InstallUISequence>
@@ -109,7 +119,17 @@
     </InstallUISequence>
     <InstallExecuteSequence>
       <LaunchConditions After="CostFinalize" />
-      <Custom Action="PrepareTailscaleState" Before="InstallServices" Condition="$CommunityService = 3" />
+      <Custom Action="RestoreCommunityService" After="InstallInitialize" Condition='WIX_UPGRADE_DETECTED AND COMMUNITY_SERVICEMARKER = "9965C82D-FAEC-4BAE-82E8-F08759F202D3"' />
+      <!-- Run the rollback registration in its own script before removing the old
+           product. On failure MSI restores the old service before this script rolls back. -->
+      <InstallExecute After="RestoreCommunityService" Condition="WIX_UPGRADE_DETECTED" />
+      <Custom Action="PrepareTailscaleState" Before="RollbackOfficialTray" Condition="$CommunityService = 3" />
+      <Custom Action="RollbackOfficialTray" Before="InstallOfficialTray" Condition="$OfficialTrayRegistration = 3" />
+      <Custom Action="InstallOfficialTray" Before="CommitOfficialTray" Condition="$OfficialTrayRegistration = 3" />
+      <Custom Action="CommitOfficialTray" Before="InstallServices" Condition="$OfficialTrayRegistration = 3" />
+      <?ifdef TestTrayRollback?>
+      <Custom Action="TestTrayRollback" After="InstallServices" Condition="TEST_TRAY_ROLLBACK = 1" />
+      <?endif?>
       <Custom Action="SetTailscaleRecovery" After="InstallServices" Condition="$CommunityService = 3" />
     </InstallExecuteSequence>
   </Package>

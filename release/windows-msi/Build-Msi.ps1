@@ -100,8 +100,7 @@ try {
     foreach ($name in 'tailscaled', 'tailscale') {
         & $go build -buildvcs=true -tags $tags -trimpath -ldflags $ldflags -o (Join-Path $payload "$name.exe") "./cmd/$name"
     }
-    & $go build -buildvcs=true -tags $tags -trimpath -ldflags "$ldflags -H=windowsgui" -o (Join-Path $payload 'tailscale-tray.exe') ./cmd/systray
-    & $go test -count=1 ./client/systray ./release/windows-msi/setrecovery
+    & $go test -count=1 ./release/windows-msi/setrecovery
     & $go build -trimpath -o (Join-Path $payload 'setrecovery.exe') ./release/windows-msi/setrecovery
 
     $winSpec = Get-Content -LiteralPath 'tsconst/wintun/wintun.go' -Raw
@@ -119,7 +118,7 @@ try {
     } finally { $winZip.Dispose() }
 
     # Read modules from the actual tagged dependency graph, including transitive ones.
-    $modules = & $go list -tags $tags -deps -f '{{with .Module}}{{if not .Main}}{{.Path}}|{{.Version}}|{{.Dir}}{{end}}{{end}}' ./cmd/tailscaled ./cmd/tailscale ./cmd/systray |
+    $modules = & $go list -tags $tags -deps -f '{{with .Module}}{{if not .Main}}{{.Path}}|{{.Version}}|{{.Dir}}{{end}}{{end}}' ./cmd/tailscaled ./cmd/tailscale ./release/windows-msi/setrecovery |
         Where-Object { $_ } | Sort-Object -Unique
     $licenseZip = [IO.Compression.ZipFile]::Open((Join-Path $payload 'THIRD-PARTY-LICENSES.zip'), 'Create')
     try {
@@ -142,6 +141,9 @@ try {
     Copy-Item -LiteralPath 'LICENSE' -Destination (Join-Path $payload 'LICENSE.txt')
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'INSTALL.md') -Destination $payload
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'Tray.ico') -Destination $payload
+    $vendorSpec = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'setrecovery/vendor_windows.go') -Raw
+    $traySha = [regex]::Match($vendorSpec, 'vendorTraySHA\s*=\s*"([0-9a-f]{64})"').Groups[1].Value
+    if (!$traySha) { throw 'No pinned official tray hash found.' }
     $wintunDllSha = (Get-FileHash -LiteralPath (Join-Path $payload 'wintun.dll')).Hash.ToLowerInvariant()
     $buildInfo = @"
 Component version: $Version
@@ -155,6 +157,8 @@ Go toolchain archive SHA-256: $($goDigests[$rev])
 Build tags: $tags
 Wintun version: $winVersion
 Wintun archive SHA-256: $winSha
+Official Windows tray: 1.104.7 (obtained at installation)
+Official tray SHA-256: $traySha
 WiX version: 4.0.6
 "@
     [IO.File]::WriteAllText((Join-Path $payload 'BUILD-INFO.txt'), ($buildInfo -replace "`r`n", "`n") + "`n")
@@ -173,7 +177,7 @@ WiX version: 4.0.6
         $previous = $null
         if ($SmokeUpgrade) {
             $previous = Join-Path $work 'upgrade-from.msi'
-            Invoke-Wix build -ext $util -arch x64 -d "PackageVersion=$previousVersion" -d "PayloadDir=$payload" -intermediatefolder (Join-Path $work 'obj-previous') -out $previous $product
+            Invoke-Wix build -ext $util -arch x64 -d TestTrayRollback=1 -d "PackageVersion=$previousVersion" -d "PayloadDir=$payload" -intermediatefolder (Join-Path $work 'obj-previous') -out $previous $product
         }
     } finally { Pop-Location }
     $sums = $msiName, 'INSTALL.md', 'BUILD-INFO.txt' | ForEach-Object {
@@ -185,7 +189,7 @@ WiX version: 4.0.6
         version = $Version; commit = $commit; longVersion = $long; shortVersion = $short
         wintunDllSha = $wintunDllSha; msi = $msi; previousMsi = $previous
         sha256 = @{ 'tailscale.exe' = (Get-FileHash -LiteralPath (Join-Path $payload 'tailscale.exe')).Hash
-                    'tailscale-tray.exe' = (Get-FileHash -LiteralPath (Join-Path $payload 'tailscale-tray.exe')).Hash
+                    'tailscale-ipn.exe' = $traySha
                     'tailscaled.exe' = (Get-FileHash -LiteralPath (Join-Path $payload 'tailscaled.exe')).Hash }
     } | ConvertTo-Json -Depth 3 | Set-Content -LiteralPath (Join-Path $WorkRoot 'test-input.json') -Encoding utf8
     Write-Host "Built $msi from $commit (dirty=$dirty)"
