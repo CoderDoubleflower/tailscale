@@ -5,10 +5,6 @@ name: gokrazy-bump
 # label so natlab-test.yml exercises the new kernels before merge.
 
 on:
-  schedule:
-    # Sunday night (Monday 05:17 UTC), off-the-hour to avoid GitHub's :00
-    # cron-stampede window.
-    - cron: "17 5 * * 1"
   workflow_dispatch:
 
 permissions:
