@@ -1,87 +1,127 @@
-# Tailscale
+# myTailscale
 
-https://tailscale.com
+基于 [Tailscale](https://github.com/tailscale/tailscale) 的个人分支，为 `tailscaled` 增加上游 SOCKS5 代理支持。`tailscale` 是命令行工具，`tailscaled` 是后台服务。
 
-Private WireGuard® networks made easy
+## 功能
 
-## Overview
+- 控制连接、DERP 中继连接和日志上传通过 SOCKS5 TCP CONNECT。
+- IPv4 的 STUN、打洞和 WireGuard 数据通过 SOCKS5 UDP ASSOCIATE；UDP 不可用且 TCP CONNECT 可用时，可通过 SOCKS5 TCP 使用 DERP。
+- 支持无认证、用户名/密码认证；修改配置后重启服务生效。
+- 不设置 `TS_UPSTREAM_SOCKS5` 时，保留原有网络行为。
 
-This repository contains the majority of Tailscale's open source code.
-Notably, it includes the `tailscaled` daemon and
-the `tailscale` CLI tool. The `tailscaled` daemon runs on Linux, Windows,
-[macOS](https://tailscale.com/kb/1065/macos-variants/), and to varying degrees
-on FreeBSD and OpenBSD. The Tailscale iOS and Android apps use this repo's
-code, but this repo doesn't contain the mobile GUI code.
+## 下载
 
-Other [Tailscale repos](https://github.com/orgs/tailscale/repositories) of note:
+打开 [mytailscale-v0.1.4 Release](https://github.com/CoderDoubleflower/tailscale/releases/tag/mytailscale-v0.1.4)，按系统选择：
 
-* the Android app is at https://github.com/tailscale/tailscale-android
-* the Synology package is at https://github.com/tailscale/tailscale-synology
-* the QNAP package is at https://github.com/tailscale/tailscale-qpkg
-* the Chocolatey packaging is at https://github.com/tailscale/tailscale-chocolatey
+| 文件 | 用途 |
+| --- | --- |
+| `tailscale.exe`、`tailscaled.exe` | Windows x64：替换官方安装目录中的同名文件 |
+| `mytailscale-v0.1.4-windows-amd64.zip` | Windows x64 两个 exe 的打包下载 |
+| `mytailscale-v0.1.4-linux-amd64.tar.gz` | Linux x86_64 / Intel、AMD 64 位 |
+| `mytailscale-v0.1.4-linux-arm64.tar.gz` | Linux aarch64 / ARM 64 位 |
+| `SHA256SUMS`、`BUILD-INFO.txt` | 文件校验与构建来源 |
 
-For background on which parts of Tailscale are open source and why,
-see [https://tailscale.com/opensource/](https://tailscale.com/opensource/).
+本次 Windows 两个 exe 复用此前基于 `fb719a2` 构建的原文件，没有重新编译；Linux 版本为本次新构建。准确的源码版本及构建信息见 Release 中的 `BUILD-INFO.txt`。
 
-## Using
+## Windows：使用官方托盘
 
-We serve packages for a variety of distros and platforms at
-[https://pkgs.tailscale.com](https://pkgs.tailscale.com/).
+1. 安装 [官方 Windows x64 客户端](https://tailscale.com/download/windows)，退出托盘，并备份安装目录中的两个同名 exe。保留官方 `tailscale-ipn.exe`、`wintun.dll` 等文件。
+2. 下载两个 exe，或解压 Windows zip。在存放两个 exe 的目录打开**管理员 PowerShell**，执行：
 
-## Other clients
-
-The [macOS, iOS, and Windows clients](https://tailscale.com/download)
-use the code in this repository but additionally include small GUI
-wrappers. The GUI wrappers on non-open source platforms are themselves
-not open source.
-
-## Building
-
-We always require the latest Go release, currently Go 1.27. (While we build
-releases with our [Go fork](https://github.com/tailscale/go/), its use is not
-required.)
-
-```
-go install tailscale.com/cmd/tailscale{,d}
+```powershell
+$ts = Join-Path $env:ProgramFiles 'Tailscale'
+Stop-Service Tailscale
+Copy-Item .\tailscale.exe, .\tailscaled.exe -Destination $ts -Force
 ```
 
-If you're packaging Tailscale for distribution, use `build_dist.sh`
-instead, to burn commit IDs and version info into the binaries:
+3. 以管理员身份创建或编辑 `%ProgramData%\Tailscale\tailscaled-env.txt`，通常是 `C:\ProgramData\Tailscale\tailscaled-env.txt`。保留其他配置，加入或修改：
 
-```
-./build_dist.sh tailscale.com/cmd/tailscale
-./build_dist.sh tailscale.com/cmd/tailscaled
+```ini
+TS_UPSTREAM_SOCKS5=127.0.0.1:1080
 ```
 
-If your distro has conventions that preclude the use of
-`build_dist.sh`, please do the equivalent of what it does in your
-distro's way, so that bug reports contain useful version information.
+4. 将文件保存为 **UTF-8 无 BOM**，然后启动服务，重新打开官方托盘登录：
 
-## Bugs
+```powershell
+Start-Service Tailscale
+& "$ts\tailscale.exe" status
+```
 
-Please file any issues about this code or the hosted service on
-[the issue tracker](https://github.com/tailscale/tailscale/issues).
+以后修改代理配置后执行 `Restart-Service Tailscale`。官方安装器升级或修复可能覆盖替换文件，届时需重新替换。
 
-## Contributing
+## Linux
 
-PRs welcome! But please file bugs. Commit messages should [reference
-bugs](https://docs.github.com/en/github/writing-on-github/autolinked-references-and-urls).
+先用 `uname -m` 查看架构：`x86_64` 选 `amd64`，`aarch64` 选 `arm64`。以 amd64 为例：
 
-We require [Developer Certificate of
-Origin](https://en.wikipedia.org/wiki/Developer_Certificate_of_Origin)
-`Signed-off-by` lines in commits.
+```bash
+tar -xzf mytailscale-v0.1.4-linux-amd64.tar.gz
+cd mytailscale-v0.1.4-linux-amd64
+```
 
-See [commit-messages.md](docs/commit-messages.md) (or skim `git log`) for our commit message style.
+包内包含 `tailscale`、`tailscaled`、systemd 服务模板及说明文件。
 
-## About Us
+- **已有官方安装**：优先保留现有服务。用 `command -v tailscale` 和 `systemctl cat tailscaled` 确认 CLI、服务 `ExecStart` 的实际路径；停止服务，备份并替换对应二进制，保留现有状态、服务和环境配置。
+- **全新安装**：使用包内 `systemd/tailscaled.service`、`systemd/tailscaled.defaults` 安装 systemd 服务。默认安装路径为 `/usr/bin/tailscale`、`/usr/sbin/tailscaled`，环境文件为 `/etc/default/tailscaled`；详细命令见 [Linux 安装说明](docs/linux-install.md) 或包内 `INSTALL.md`。
 
-[Tailscale](https://tailscale.com/) is primarily developed by the
-people at https://github.com/orgs/tailscale/people. For other contributors,
-see:
+服务安装完成后，用 systemd 设置代理：
 
-* https://github.com/tailscale/tailscale/graphs/contributors
-* https://github.com/tailscale/tailscale-android/graphs/contributors
+```bash
+sudo systemctl edit tailscaled
+```
 
-## Legal
+在编辑器中写入：
 
-WireGuard is a registered trademark of Jason A. Donenfeld.
+```ini
+[Service]
+Environment="TS_UPSTREAM_SOCKS5=127.0.0.1:1080"
+```
+
+然后执行：
+
+```bash
+sudo systemctl daemon-reload
+sudo systemctl restart tailscaled
+sudo tailscale up
+tailscale status
+```
+
+使用包内模板时，也可把 `TS_UPSTREAM_SOCKS5=127.0.0.1:1080` 加到 `/etc/default/tailscaled`，保留原有 `PORT`、`FLAGS` 等内容。两种配置方式选一种；已有同名变量时修改原位置，避免重复配置。
+
+普通 Linux 不会读取 Windows 风格的 `tailscaled-env.txt`；在终端执行 `export` 也不会改变已运行的 systemd 服务环境。
+
+## 代理地址与认证
+
+`TS_UPSTREAM_SOCKS5` 必须是**数字 IP:端口**，例如 `127.0.0.1:1080`、`[::1]:1080`；不要加 `socks5://`，也不要填 `localhost` 或域名。
+
+需要用户名密码时，创建 UTF-8 无 BOM 的 JSON 文件：
+
+```json
+{"username":"your-user","password":"your-password"}
+```
+
+把 `TS_UPSTREAM_SOCKS5_AUTH_FILE` 设置为该文件的**绝对路径**。Windows 环境文件示例：
+
+```ini
+TS_UPSTREAM_SOCKS5_AUTH_FILE=C:\ProgramData\Tailscale\socks5-auth.json
+```
+
+Linux systemd override 示例（放在同一个 `[Service]` 下）：
+
+```ini
+Environment="TS_UPSTREAM_SOCKS5_AUTH_FILE=/etc/tailscale/socks5-auth.json"
+```
+
+限制认证文件权限，只允许服务账户和管理员读取；修改后重启服务。认证字段、文件权限及协议细节见 [上游 SOCKS5 说明](docs/upstream-socks5.md)。
+
+## 使用范围
+
+- UDP 功能需要代理支持 **UDP ASSOCIATE**，目前仅支持 IPv4 目的地址；能否直连对端还取决于代理、NAT 和对端网络。
+- 代理覆盖上述 daemon 数据路径；独立 DNS 解析器、单独执行的 `tailscale netcheck` 和本地 peer-relay 服务不在覆盖范围内。这不是系统全局代理。
+- 覆盖范围内的连接失败后不会自动直连目标。停用时删除或清空 `TS_UPSTREAM_SOCKS5`，再重启服务。
+- 原生 `HTTP_PROXY` / `HTTPS_PROXY` 仍可用于 HTTP 代理，但不提供 SOCKS5 UDP 转发；启用本分支配置时，上述路径优先使用 `TS_UPSTREAM_SOCKS5`。
+
+## 上游与贡献
+
+本项目基于 [Tailscale 开源代码](https://github.com/tailscale/tailscale)，遵循 [LICENSE](LICENSE)。构建可使用仓库中的 `build_dist.sh`；贡献请遵循 [提交规范](docs/commit-messages.md)，并添加 `Signed-off-by`。
+
+WireGuard 是 Jason A. Donenfeld 的注册商标。
