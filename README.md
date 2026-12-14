@@ -49,45 +49,25 @@ Start-Service Tailscale
 
 以后修改代理配置后执行 `Restart-Service Tailscale`。官方安装器升级或修复可能覆盖替换文件，届时需重新替换。
 
-## Linux
+## Linux：一条命令安装并配置
 
-先用 `uname -m` 查看架构：`x86_64` 选 `amd64`，`aarch64` 选 `arm64`。以 amd64 为例：
-
-```bash
-tar -xzf mytailscale-v0.1.4-linux-amd64.tar.gz
-cd mytailscale-v0.1.4-linux-amd64
-```
-
-包内包含 `tailscale`、`tailscaled`、systemd 服务模板及说明文件。
-
-- **已有官方安装**：优先保留现有服务。用 `command -v tailscale` 和 `systemctl cat tailscaled` 确认 CLI、服务 `ExecStart` 的实际路径；停止服务，备份并替换对应二进制，保留现有状态、服务和环境配置。
-- **全新安装**：使用包内 `systemd/tailscaled.service`、`systemd/tailscaled.defaults` 安装 systemd 服务。默认安装路径为 `/usr/bin/tailscale`、`/usr/sbin/tailscaled`，环境文件为 `/etc/default/tailscaled`；详细命令见 [Linux 安装说明](docs/linux-install.md) 或包内 `INSTALL.md`。
-
-服务安装完成后，用 systemd 设置代理：
+适用于使用 **systemd** 的 Linux，自动选择 `amd64` / `arm64`。把下面的 `127.0.0.1:1080` 换成实际 SOCKS5 代理地址：
 
 ```bash
-sudo systemctl edit tailscaled
+curl -fsSL https://raw.githubusercontent.com/CoderDoubleflower/tailscale/main/install.sh | sudo bash -s -- --socks5 127.0.0.1:1080
 ```
 
-在编辑器中写入：
-
-```ini
-[Service]
-Environment="TS_UPSTREAM_SOCKS5=127.0.0.1:1080"
-```
-
-然后执行：
+代理需要用户名和密码时，加上 `--proxy-auth`；脚本会从终端询问，不用把密码写进命令：
 
 ```bash
-sudo systemctl daemon-reload
-sudo systemctl restart tailscaled
-sudo tailscale up
-tailscale status
+curl -fsSL https://raw.githubusercontent.com/CoderDoubleflower/tailscale/main/install.sh | sudo bash -s -- --socks5 127.0.0.1:1080 --proxy-auth
 ```
 
-使用包内模板时，也可把 `TS_UPSTREAM_SOCKS5=127.0.0.1:1080` 加到 `/etc/default/tailscaled`，保留原有 `PORT`、`FLAGS` 等内容。两种配置方式选一种；已有同名变量时修改原位置，避免重复配置。
+脚本下载并校验发行包，安装、启用和启动服务，同时写入代理配置。已有安装会保留原服务参数和登录状态；已在线的设备不会重置 Tailscale 偏好。首次使用仍需在浏览器打开终端显示的登录链接完成授权。
 
-普通 Linux 不会读取 Windows 风格的 `tailscaled-env.txt`；在终端执行 `export` 也不会改变已运行的 systemd 服务环境。
+后续代理设置在 `/etc/tailscale/mytailscale-proxy.env`，修改后执行 `sudo systemctl restart tailscaled`。已有认证 JSON 可用 `--auth-file /绝对路径` 导入；不使用代理选 `--no-proxy`，暂不触发登录选 `--no-login`。
+
+一键脚本目前不支持 OpenWrt、Alpine OpenRC 等非 systemd 系统。完整参数、认证、配置优先级及手动安装见 [Linux 安装说明](docs/linux-install.md)。
 
 ## 代理地址与认证
 
@@ -105,11 +85,7 @@ tailscale status
 TS_UPSTREAM_SOCKS5_AUTH_FILE=C:\ProgramData\Tailscale\socks5-auth.json
 ```
 
-Linux systemd override 示例（放在同一个 `[Service]` 下）：
-
-```ini
-Environment="TS_UPSTREAM_SOCKS5_AUTH_FILE=/etc/tailscale/socks5-auth.json"
-```
+Linux 一键安装使用 `--proxy-auth` 或 `--auth-file /绝对路径` 配置认证；手动安装的环境变量示例见 [Linux 安装说明](docs/linux-install.md)。
 
 限制认证文件权限，只允许服务账户和管理员读取；修改后重启服务。认证字段、文件权限及协议细节见 [上游 SOCKS5 说明](docs/upstream-socks5.md)。
 
@@ -117,7 +93,7 @@ Environment="TS_UPSTREAM_SOCKS5_AUTH_FILE=/etc/tailscale/socks5-auth.json"
 
 - UDP 功能需要代理支持 **UDP ASSOCIATE**，目前仅支持 IPv4 目的地址；能否直连对端还取决于代理、NAT 和对端网络。
 - 代理覆盖上述 daemon 数据路径；独立 DNS 解析器、单独执行的 `tailscale netcheck` 和本地 peer-relay 服务不在覆盖范围内。这不是系统全局代理。
-- 覆盖范围内的连接失败后不会自动直连目标。停用时删除或清空 `TS_UPSTREAM_SOCKS5`，再重启服务。
+- 覆盖范围内的连接失败后不会自动直连目标。Linux 一键安装可用 `--no-proxy` 停用；手动配置时清空 `TS_UPSTREAM_SOCKS5`，再重启服务。
 - 原生 `HTTP_PROXY` / `HTTPS_PROXY` 仍可用于 HTTP 代理，但不提供 SOCKS5 UDP 转发；启用本分支配置时，上述路径优先使用 `TS_UPSTREAM_SOCKS5`。
 
 ## 上游与贡献
