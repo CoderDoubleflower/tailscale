@@ -47,7 +47,9 @@ foreach ($name in $expected.Keys) {
 }
 $versionOutput = (& (Join-Path $assets 'tailscale.exe') version) -join "`n"
 $daemonVersion = (& (Join-Path $assets 'tailscaled.exe') --version) -join "`n"
-if (!$versionOutput.StartsWith("1.107.14`n") -or !$versionOutput.Contains('long version: 1.107.14-tfb719a2a4') -or $versionOutput -cne $daemonVersion) {
+if (!$versionOutput.StartsWith("1.107.42`n") -or !$versionOutput.Contains('long version: 1.107.42-tfb719a2a4') -or $versionOutput -cne $daemonVersion) {
+    Write-Host "tailscale.exe version:`n$versionOutput"
+    Write-Host "tailscaled.exe version:`n$daemonVersion"
     throw 'Unexpected original executable version.'
 }
 & (Join-Path $assets 'tailscale.exe') --help 2>&1 | Out-Null
