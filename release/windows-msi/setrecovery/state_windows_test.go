@@ -31,6 +31,8 @@ func TestStateACL(t *testing.T) {
 		{"null dacl", "O:SYD:NO_ACCESS_CONTROL", stateEnvFile, "missing DACL"},
 		{"ancestor write dacl", "O:SYD:P(A;;WD;;;BU)(A;;0x40000;;;BU)", stateAncestor, "untrusted"},
 		{"config write", "O:BAD:P(A;;FW;;;WD)", stateEnvFile, "untrusted"},
+		{"personal config owner", "O:S-1-5-21-1-2-3-1001D:AI(A;ID;FA;;;SY)(A;ID;FA;;;BA)(A;ID;FA;;;S-1-5-21-1-2-3-1001)", stateEnvFile, "owner"},
+		{"changed owner but personal write remains", "O:BAD:AI(A;ID;FA;;;SY)(A;ID;FA;;;BA)(A;ID;FA;;;S-1-5-21-1-2-3-1001)", stateEnvFile, "untrusted"},
 		{"state inherit write", "O:SYD:P(A;OICIIO;FW;;;BU)", stateDirectory, "untrusted"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -59,6 +61,9 @@ func TestPrepareStateDir(t *testing.T) {
 		t.Fatal(err)
 	}
 	config := filepath.Join(dir, "tailscaled-env.txt")
+	if data, err := os.ReadFile(config); err != nil || len(data) != 0 {
+		t.Fatalf("new config = %q, %v; want empty file", data, err)
+	}
 	if err := os.WriteFile(config, []byte("fixture"), 0600); err != nil {
 		t.Fatal(err)
 	}

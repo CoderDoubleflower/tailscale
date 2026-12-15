@@ -13,6 +13,9 @@
     <Launch Condition="Installed OR NOT COMMUNITY_SAME_VERSION"
             Message="This community version is already installed. Use its original installer to repair it, or install a newer version." />
     <MediaTemplate EmbedCab="yes" />
+    <UI>
+      <Error Id="1722" Message="Setup step [2] failed. If the step is PrepareTailscaleState, check the permissions on %ProgramData%\Tailscale and tailscaled-env.txt. See the recovery instructions in INSTALL.md on the GitHub release page." />
+    </UI>
 
     <Property Id="COMMUNITY_SERVICETYPE" Secure="yes">
       <RegistrySearch Id="FindTailscaleServiceType" Root="HKLM" Key="SYSTEM\CurrentControlSet\Services\Tailscale"
